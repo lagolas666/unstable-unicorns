@@ -1,9 +1,10 @@
 # PROJECT_MAP — Карта задач «Неудержимые единороги»
 
-> Последнее обновление: 16.11.2026 — V7-4: этапы 1–4 инфраструктуры приняты (schema/frame/pump/DrawFrame lifecycle); runtime draw-trigger continuation отложена по решению Даниила (вариант B). Два integration RED `v74ExecutorDrawTrigger.test.ts` остаются вне текущего scope. См. `docs/HANDOFF_2026-11-16.md`.
+> Последнее обновление: 16.11.2026 — добавлено общее правило локальной проверки через Playwright Chromium; начат UI smoke-подэтап админки карт. V7-4: этапы 1–4 инфраструктуры приняты (schema/frame/pump/DrawFrame lifecycle); runtime draw-trigger continuation отложена по решению Даниила (вариант B). Два integration RED `v74ExecutorDrawTrigger.test.ts` остаются вне текущего scope. См. `docs/HANDOFF_2026-11-16.md`.
 - **V7-3 ПРИНЯТ: prevent/destroy, prevent/on_enter_stable, reactive_trigger, modify_action. Все 5 RED-тестов зелёные. Регрессия 63/63 suites, 541 passed, 4 skipped.**
 - **Решение Даниила (14.11.2026): сложную механику отмены жертвы для «Вмешательства» пока не реализовывать; карту временно не включать в колоду. В JSON-каталогах она помечается `active:false`, `deck_count:0`. Это откладывает только данную ветку V7-4, не всю V7-4.**
 > Правило: агент начинает работу → переводит задачу в **В работе**; завершает → в **На проверке**; Аналитик/Тестировщик → в **Готово**.
+> Общее правило локальной UI-проверки для всех агентов: использовать Python Playwright с headless Chromium из `_tools/.venv-playwright`, сначала ждать `networkidle`, затем проверять отображение/консоль; localhost не открывать через встроенный `browser_open`. Скрипты и новые артефакты проверок хранить в `_tools/`.
 
 ---
 
@@ -15,6 +16,9 @@
 | V7-4 этап 2 — `continuation.ts`: typed plain-data Play/Effect/Action/Trigger/Draw frames, pure stack/cursor helpers и envelope JSON validation/round-trip; runtime не подключён | 15.11.2026 | Аналитик — тест `continuation.test.ts` 11/11, `npx tsc --noEmit` exit 0; полный Jest 67/68 suites, 586 passed / 2 failed / 4 skipped. Оба RED — ожидаемые `v74ExecutorDrawTrigger.test.ts` (строки 57, 138), вне scope этапа 2. |
 | V7-4 этап 3 — чистый `pumpStep` guard в `continuation.ts`: блокирует при active/queued pending, иначе сообщает верхний кадр или complete; без runtime-вызовов и мутации continuation | 15.11.2026 | Аналитик — независимый целевой Jest `continuation.test.ts` + `continuationPump.test.ts`: 2 suites / 16 tests PASS; `npx tsc --noEmit` exit 0; scoped `git diff --check` exit 0. Полный Jest: 68/69 suites, 591 passed / 2 failed / 4 skipped; оба известных RED `v74ExecutorDrawTrigger.test.ts:57,138`; предупреждение об async operations. Чужой `docs/MONETIZATION_AND_AVATARS.md` whitespace вне scope. Принят только pump infrastructure, не gameplay continuation/V7-4. |
 | V7-4 этап 4 — чистые DrawFrame lifecycle helpers (`nextDrawAttempt`, `resolveDrawAttempt`): следующая попытка/завершение, один результат на один добор, отмена расходует только текущую попытку; runtime/service не подключены | 15.11.2026 | Аналитик — независимо проверено: целевые Jest 3 suites / 27 tests PASS; `npx tsc --noEmit` exit 0. Полный Jest 69/70 suites, 602 passed / 2 failed / 4 skipped; оба известных RED `v74ExecutorDrawTrigger.test.ts:57,138`; предупреждение о незавершённых async operations. Изменения в новых untracked файлах проверены чтением; `git diff --check` к ним не применим. Принимается только lifecycle helpers, не runtime draw continuation/V7-4 целиком. |
+| Тестовая регрессия Card effect trigger schema — все 19 `CATALOG_TRIGGERS`, все 8 `LEGACY_TRIGGERS` принимаются; неизвестный trigger отклоняется (`server/test/cardTriggerSchema.test.ts`) | 16.11.2026 | Аналитик — независимо проверено: целевой Jest 1 suite / 28 tests PASS; `npx tsc --noEmit` exit 0; `git diff --check -- server/test/cardTriggerSchema.test.ts` exit 0; файл теста — единственное изменение исполнителя. Полный Jest: 70/71 suites, 630 passed / 2 failed / 4 skipped; оба ожидаемых вне scope RED — `v74ExecutorDrawTrigger.test.ts:57,138`; предупреждение о незакрытых async operations. Принят только test-only этап, не runtime/V7-4 целиком. |
+| P3.3 — test-only `/api/game/test/*` endpoints вынесены в `testHelpers.ts`; test router подключён в `testApp.ts` и 8 legacy apps, production isolation подтверждён (`testHelperIsolation.test.ts`) | 16.11.2026 | Аналитик — целевые 9 suites / 136 tests PASS, включая production isolation; `npx tsc --noEmit` и scoped `git diff --check` — exit 0. Полный Jest: 71/72 suites, 631 passed / 2 failed / 4 skipped; единственный failing suite — два известных вне scope RED `v74ExecutorDrawTrigger.test.ts:57,138`; Jest сообщил о незавершённых async operations. P3.3 принят в согласованном scope; общий Jest остаётся красным по отдельной V7-4 задаче. |
+| UI-этап словаря эффектов: подключить `GET /api/cards/vocabulary` к обоим визуальным DSL-редакторам (`visualMode`/`meVisualMode`), использовать динамические kind/trigger options, сохранять неизвестные текущие значения; неподдерживаемые builder kind нельзя добавлять, UI объясняет ограничение | 16.11.2026 | Аналитик — независимо проверено: оба редактора используют общие словарные options и сохраняют текущие значения в options; для unsupported kind обе кнопки disabled и у каждой отображается условный Alert с объяснением. Свежий `npm --prefix client run build` — exit 0 (1078 modules; chunk-size warning); `git diff --check -- client/src/pages/Admin.tsx` — exit 0. Принят только UI-этап, визуальная проверка в браузере не выполнялась. |
 | База данных: 329 карт в v2, Mongoose схема Card.ts | 07.11.2026 | Аналитик |
 | Словарь эффектов docs/effect-vocabulary.md (43 kind, 19 trigger) | 07.11.2026 | Аналитик |
 | exclude_self — фильтр matchesFilter (E1–E4 зелёные) | 06.11.2026 | Аналитик |
@@ -46,6 +50,7 @@
 | Задача | Передано | Проверяет |
 |--------|----------|-----------|
 | Удалить только невалидный post-success direct `cancel` RED; целевые/полные гейты сверены | 14.11.2026 | Аналитик — ПРИНЯТО: целевой 11/11; Jest 66 suites / 572 passed / 4 skipped, TSC exit 0; предупреждение async operations оставлено отдельным follow-up. |
+| UI smoke-проверка обоих visual DSL-редакторов админки (создание + редактирование, mock-вид, fallback словаря) через Playwright Chromium: 23/23 OK | 16.11.2026 | Аналитик — проверить отчёт `_tools/admin_dsl_smoke_report_2026-11-16.md` и 7 скриншотов в `_tools/admin_dsl_smoke_artifacts/` |
 
 
 ---
@@ -58,25 +63,27 @@
 | Задача | Исполнитель | Старт |
 | V7-4 draw continuation runtime - DEFERRED 2026-11-16 (Daniil, option B). Infrastructure stages 1-4 only; no gameplay runtime. Two integration RED cases in `v74ExecutorDrawTrigger.test.ts` remain outside current scope (last targeted Jest: 2 failed, exit 1). Resume only after separate scope approval. Details: `docs/HANDOFF_2026-11-16.md`. | Deferred | 2026-11-16 |
 
+
 ## 🔴 Бэклог (Backlog)
 
 ### Приоритет 2 — V7-3: оставшиеся while_in_stable kind
 - [x] RED-тесты (Тестировщик) — готовы, v7RedMissingKinds.test.ts
 - [x] Архитектура реакций (reactive_trigger, modify_action, prevent/destroy, prevent/on_enter) — заглушки
 
-### Приоритет 3 — Декомпозиция game.ts (1088 строк)
-- [ ] Вынести gameStore.ts (сделано, Map games)
-- [ ] Перевести socket + /lobby + /room на gameStore
-- [ ] /playtest оставить отладочной панелью
+### Приоритет 3 — Декомпозиция `server/src/routes/game.ts` (текущий файл ~1180 строк)
+- [x] Вынести gameStore.ts (`Map games`); REST-роуты импортируют общий store
+- [x] Перевести socket-обработчики на общий `gameStore` (`getGame`); legacy socket-обработчики отдельного gameInstance отсутствуют
+- [x] Этап P3.3 (Бэкенд + Тестировщик): вынести test-only `/api/game/test/*` endpoints из `routes/game.ts` в отдельный router, подключаемый только в `testApp.ts`; сохранить URL, адаптировать 8 legacy test apps, напрямую монтирующих `gameRouter`, и подтвердить production isolation — принят Аналитиком 16.11.2026; доказательства и известные вне-scope RED в таблице Done.
 
 ### Приоритет 5 — Админка карт
-- [ ] Расширение схемы Mongoose (TRIGGERS: 13→19 значений)
-- [ ] Динамический словарь эффектов из catalog.v2.json
-- [ ] EffectChip с иконкой (Fig-стиль)
-- [ ] UI редактирования эффектов карты
+- [x] Расширить допустимые trigger-значения Mongoose: единый `TRIGGERS` (19 catalog + 8 legacy) и schema regression проверены 16.11.2026 (`cardTriggerSchema.test.ts`, 28 tests)
+- [x] Динамический словарь эффектов из `catalog.v2.json` — этап 1: read-only `GET /api/cards/vocabulary`; уникальные непустые отсортированные `kinds`/`triggers`, без DB/runtime. Принято Аналитиком 16.11.2026: целевой Jest 1/1, `npx tsc --noEmit` и scoped diff-check exit 0; полный Jest ограничен двумя известными вне-scope RED `v74ExecutorDrawTrigger.test.ts:57,138`.
+- [x] Подключить словарь `GET /api/cards/vocabulary` к обоим визуальным DSL-редакторам админки: общие API kind/trigger options, сохранение неизвестных текущих значений, disabled + объясняющий Alert для неподдерживаемых builder kind. Принято Аналитиком 16.11.2026 после независимой проверки `client/src/pages/Admin.tsx`; свежий frontend build и scoped diff-check прошли. Браузерная проверка не выполнялась.
+- [ ] UI редактирования эффектов карты — **подэтапы приняты Аналитиком 16.11.2026:** `EffectChipsPanel` показывает действия в обоих DSL-редакторах; условный показ существующих контролов формы использует `KIND_BUILDERS[kind].fields` в обоих редакторах, с fallback для unsupported kind и без пустых рядов. **Подэтап «семантические иконки action-чипов» ПРИНЯТ Аналитиком 16.11.2026:** `GROUP_ICONS` в `EffectChip.tsx`, glyph 12px слева по `CHIP_DESIGNS[kind].group` (не по имени карты/action kind); подписи, quantity, trigger tooltip, цвета/геометрия не менялись. Неизвестный kind сохраняет текстовый fallback с группой `special` и её иконкой; неизвестная группа отображается без иконки, текст остаётся читаемым. Независимые гейты: свежие `npm --prefix client run build` и `git diff --check -- client/src/components/EffectChip.tsx` — exit 0. Figma-сверка не выполнялась (REST 429); локальная проверка в Playwright Chromium назначена следующим коротким этапом; общий UI пункт остаётся открытым. Детали — `docs/MEMORY.md`.
 
 ### Follow-up отдельно от V7-4
-- [ ] Локализовать и устранить/корректно очистить hand-limit `Timeout` в `schedulePendingResolution` (`endTurn` → `openHandLimitWindow`); это отдельная задача и не входит в текущий V7-4 follow-up.
+- [x] Hand-limit Timeout — read-only диагностика: Jest open-handle warning локализован в `playContract.test.ts` E3, который открывает hand-limit окно и завершает тест без cleanup. `bug01HandLimitTimer.test.ts` (1/1) и `handLimitTurnTimer.test.ts` (4/4) проходят без warning; lifecycle `closePending()`/`deleteGame()` очищает timeout. Runtime-дефект не подтверждён; узкий fix-stage — cleanup созданной игры/окна в teardown теста E3, без правок `server/src/**`.
+- [ ] Hand-limit Timeout — **cleanup E3 внесён и scoped-проверка пройдена; приёмка заблокирована полным Jest**. В `server/test/playContract.test.ts` тело E3 обёрнуто в `try/finally`, `finally` вызывает `deleteGame(id)` для штатной очистки pending timeout; runtime не менялся. Независимая проверка: целевой Jest `playContract.test.ts --detectOpenHandles` — 1 suite / 15 tests PASS, open-handle warning отсутствует; `npx tsc --noEmit` и scoped `git diff --check` — exit 0. Полный `npm test` из `server/` — exit 1: 70/71 suites, 630 passed / 2 failed / 4 skipped; оба падения в вне-scope `v74ExecutorDrawTrigger.test.ts:57,138`, плюс Jest сообщает о незавершённых async operations. Остаётся BLOCKED по полному гейту; не приписывать два V7-4 RED cleanup-изменению. Изменён только целевой тест.
 
 - [ ] V7-4 follow-up draw-trigger — **ОТЛОЖЕНО 16.11.2026 по выбору Даниила (вариант B):** текущая реализация ограничена уже принятыми чистыми DrawFrame lifecycle/helpers; runtime-интеграция не выполняется, отдельный helper этап не передаётся, поскольку чистые helpers уже приняты (V7-4 этап 4). Интеграционные RED `v74ExecutorDrawTrigger.test.ts` остаются известными и не принимаются как критерий helper-only scope: JSON restore двух draw и nested `on_opponent_sacrifices`/outer-effect ordering требуют сериализуемого effect cursor и подключения обоих `trigger_effect` service pending paths. Последняя targeted проверка Бэкенда: 2 failed, exit 1; код не менял; полный Jest/tsc не запускал. Возобновлять только по отдельному решению о runtime continuation scope. Не менять официальный `/draw`/`deferredDraw`, arbitrary deferred effects, пред-sacrifice/general cancel. Существующие shared diffs не атрибутировать; никаких сравнений по имени карты.
 - [ ] Direct `cancel` в executor — ОТЛОЖЕНО 14.11.2026 по решению Даниила: текущий тест `direct cancel action in a non-draw trigger...` в `server/test/v74FollowupTriggers.test.ts` признан невалидным критерием, поскольку `on_opponent_sacrifices` — post-success событие и активной цели `stack` уже нет. Не реализовывать фиктивный no-op и не отменять/откатывать жертву задним числом. Возобновлять только с отдельным тестом, где `cancel` получает реально активную цель.
@@ -88,6 +95,12 @@
 ### Приоритет 6 — Перенос макетов из Figma
 - [ ] Ассеты 1:1
 - [ ] UI компоненты
+- [ ] **Анимации и Game Feel (Фронтенд, отложено до завершения текущего спринта):** добавить анимации появления карт, наведения, розыгрыша карты и тряски экрана, используя Framer Motion; детали и таблица анимаций — согласно ранее согласованной таблице Даниила.
+
+### Приоритет 7 — Система Аватаров и Монетизация *(отложено; не брать в работу до завершения текущего спринта и отдельного решения о старте)*
+- [ ] Схема БД для аватаров: отдельные данные/коллекция аватаров и поле `bonuses: string[]`; аватар — отдельный визуальный слот, не игровая карта. Основа: `docs/MONETIZATION_AND_AVATARS.md`, блок 2.
+- [ ] Триггер `on_game_start` для бонусов аватара: применить согласованные стартовые бонусы при старте игры с соблюдением ограничений и баланса из `docs/MONETIZATION_AND_AVATARS.md`; gameplay/pay-to-win детали уточнять до реализации.
+- [ ] UI экрана выбора аватара: первый вход — выбор 1 из 3 обычных аватаров, предпросмотр, редкость/бонус/описание и подтверждение; основа: раздел 6.1 `docs/MONETIZATION_AND_AVATARS.md`.
 
 ---
 

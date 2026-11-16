@@ -1,0 +1,126 @@
+{
+  "results": [
+    {
+      "name": "страница /admin загрузилась",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "список карт отрендерился",
+      "ok": true,
+      "detail": "карт в списке: 10"
+    },
+    {
+      "name": "словарь: опций ТРИГГЕРА >= 19",
+      "ok": true,
+      "detail": "n=20; примеры: Когда любого единорога жертвуют или уничтожают; При входе в стойло; При выходе из стойла; Когда соперник разыгрывает карту; Когда соперник играет «Нет!»; Когда соперник разыгрывает магическую карту"
+    },
+    {
+      "name": "словарь: опций ДЕЙСТВИЯ >= 42",
+      "ok": true,
+      "detail": "n=42"
+    },
+    {
+      "name": "draw: показывается «Количество» (conditional)",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "кнопка «Добавить действие» активна для draw",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "действие попало в группу",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "группа добавлена (раздел «Эффекты карты»)",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "EffectChip «Взять 2» с иконкой (EffectChipsPanel)",
+      "ok": true,
+      "detail": "svg=1"
+    },
+    {
+      "name": "tooltip чипа",
+      "ok": true,
+      "detail": "Взять 2 · Из колоды в руку. · on_any_unicorn_sacrificed_or_destroyed"
+    },
+    {
+      "name": "move: показываются «Из зоны»/«В зону»/«Область»",
+      "ok": true,
+      "detail": "«Из зоны» виден: True"
+    },
+    {
+      "name": "copy_effects (fields:{}): «Количество» скрыто",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "copy_effects (fields:{}): «Из зоны» скрыто",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "неподдерживаемый kind: кнопка «Добавить действие» disabled",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "неподдерживаемый kind: Alert «пока нет конструктора» виден",
+      "ok": true,
+      "detail": "Для действия «fake unsupported kind xyz» пока нет конструктора: выбрать его можно, но добавить в группу нельзя. Уже настроенные эффекты карты сохраняются без из"
+    },
+    {
+      "name": "fallback: Alert warning о недоступном словаре",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "fallback: список действий всё равно заполнился (>= 40)",
+      "ok": true,
+      "detail": "n=48"
+    },
+    {
+      "name": "диалог «Редактировать карту» открыт",
+      "ok": true,
+      "detail": "карта: MAGIC / A Cute Attack / Выбери другого игрока. DESTROY 3 Unicorn crds в thв plyer's Stble и положи 3 Bby Unicorn crds из Дет"
+    },
+    {
+      "name": "JSON-режим по умолчанию (textarea эффектов)",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "name": "в диалоге редактирования чипы существующих эффектов рендерятся",
+      "ok": true,
+      "detail": "чипов с иконками: 0 (0 допустимо, если у карты нет эффектов)"
+    },
+    {
+      "name": "словарь в диалоге редактирования: опций действия >= 42",
+      "ok": true,
+      "detail": "n=42"
+    },
+    {
+      "name": "редактирование: draw показывает «Количество»",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "редактирование: «Текущая группа: 1 действий»",
+      "ok": true,
+      "detail": ""
+    }
+  ],
+  "console_errors": [
+    "Failed to load resource: net::ERR_FAILED",
+    "Failed to load resource: net::ERR_FAILED",
+    "MUI: The popover component is too tall.\nSome part of it can not be seen on the screen (31px).\nPlease consider adding a `max-height` to improve the user-experience."
+  ],
+  "page_errors": [],
+  "http_4xx": []
+}
