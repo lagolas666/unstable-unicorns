@@ -65,6 +65,79 @@ export const palette = {
   rainbow: ['#f4acca', '#f5ce8d', '#b7d9be', '#a2d9ed', '#c9b1e7', '#eeacce'],
 } as const;
 
+// ─── Экран «Радужная · Главное меню» ─────────────────────────────────────────
+// Источник — файл Figma UNICORNS (4BCjokaKin9wiZYFIBhlUo), frame 17:34802.
+// Значения сняты REST-экспортом 16.11.2026; переиспользуют atlas* из palette.
+export const homeMenu = {
+  /** Радужная лессировка дерева: 6 стопов горизонтального градиента (слои 17:34900 и 17:34899) */
+  rainbow: ['#ffb8d1', '#ffe7a4', '#b8ead3', '#ade0f4', '#c6a5ec', '#f9b6db'],
+  /** Игровое сукно: градиент и золотая кромка (17:34897) */
+  feltTop: '#e8dbf2',
+  feltBottom: '#d5eae9',
+  feltEdge: '#fff6e7',
+  /** Резной борт: светлая окантовка и тени (17:34899: drop 0 8px 18px #604775 21% + inner блик белый 25%) */
+  boardEdge: '#fff6da',
+  boardShadow: '0 8px 18px rgba(96, 71, 117, 0.21)',
+  boardInset: 'inset 0 2px 2px rgba(255, 255, 255, 0.25)',
+  /** Игровое сукно: внутренняя тень (17:34897: 0 6px 20px #7a5b8a 21%) */
+  feltInset: 'inset 0 6px 20px rgba(122, 91, 138, 0.21)',
+  /** Камень кнопок: оправа, золото и контур (17:34822) */
+  stoneDark: '#34372f',
+  stoneGold: '#b9a77a',
+  stoneEdge: '#54432b',
+  /** Грани кнопок: фиолетовая «Играть» и сиреневые «Правила/Настройки/Профиль» */
+  faceVioletTop: '#c28ae9',
+  faceVioletBottom: '#7b36ae',
+  faceLilacTop: '#b098cb',
+  faceLilacBottom: '#75598f',
+  faceEdge: '#f3d2ff',
+  /** Плашка переключателя темы (17:34812) */
+  pillBg: '#fffef9',
+  /** Кольцо печати за меню (17:34896) */
+  sealRing: '#b8a2c3',
+  /** Заклёпки по углам стола (17:34803..17:34806) */
+  rivetLight: '#ead6a3',
+  rivetEdge: '#bba278',
+  /** Радиусы слоёв стола (px, из макета) */
+  boardRadius: 72,
+  inlayRadius: 60,
+  feltRadius: 48,
+  themeOptionRadius: 20,
+} as const;
+
+// ─── Экран «Мрачная · Главное меню» ──────────────────────────────────────────
+// Тёмный вариант сцены Home по мотивам тёмного стола макета (121:7560):
+// приглушённый фиолетовый борт вместо радуги, сукно atlasFelt с золотой кромкой.
+// Светлая пара значений остаётся в homeMenu; сцена выбирает набор по режиму темы.
+export const homeDark = {
+  /** Борт: приглушённый фиолетовый градиент вместо радужного */
+  boardBg: 'linear-gradient(111.44deg, #4a3a5c 0%, #2e2440 45%, #1d3a3a 100%)',
+  boardBorder: '#4a3a5c',
+  boardShadow: '0 8px 18px rgba(0, 0, 0, 0.45)',
+  boardInset: 'inset 0 2px 2px rgba(255, 255, 255, 0.08)',
+  /** Инкрустация и сукно: тёмный фиолет + atlasFelt с золотой кромкой */
+  inlayBg: '#241d2e',
+  inlayBorder: '#4a3a5c',
+  feltBg: 'linear-gradient(115.37deg, #17251f 0%, #101c17 100%)',
+  feltBorder: '#b99c62',
+  feltShadow: 'inset 0 6px 20px rgba(0, 0, 0, 0.45)',
+  /** Текст сцены: cream/muted-dark из атласа + светящаяся сирень для акцентов */
+  ink: '#f5e5c4',
+  muted: '#beb49c',
+  violet: '#c28ae9',
+  /** Затемнение деревянного фона по краям сцены */
+  dim: 'rgba(14, 10, 20, 0.55)',
+  glazeOpacity: 0.3,
+  /** Плашка темы: тёмная основа, неактивный и активный чипы */
+  pillBg: '#241d2e',
+  pillInactive: '#322a3d',
+  pillActiveDark: '#17110f',
+  pillShadow: '0 2px 8px rgba(0, 0, 0, 0.4)',
+  /** Заклёпки: тёмная бронза вместо светлого золота */
+  rivetBg: 'linear-gradient(135deg, #3a2f1f, #241d13)',
+  rivetBorder: '#6b5d44',
+} as const;
+
 // ─── Тени ────────────────────────────────────────────────────────────────────
 export const shadows = {
   /** Главная тень макета: x2 y7 blur12 #81576b 19% (27 вхождений) */
