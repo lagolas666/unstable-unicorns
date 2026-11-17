@@ -96,7 +96,7 @@ export default function App() {
         </Box>
       </Drawer>
 
-      <Box sx={{ flexGrow: 1, ml: { md: `${drawerWidth}px` } }}>
+      <Box sx={{ flexGrow: 1, minWidth: 0, ml: { md: `${drawerWidth}px` } }}>
         <AppBar position="sticky" color="transparent" elevation={0}>
           <Toolbar>
             {isSm && (

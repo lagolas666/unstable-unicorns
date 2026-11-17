@@ -1,8 +1,8 @@
 import React from 'react';
-import { fonts, radii, typeScale } from '../../theme/tokens';
+import { palette, fonts } from '../../theme/tokens';
 import type { TablePalette } from '../../theme/tablePalette';
 
-/** Статус готовности. Сейчас лобби его не отдаёт — тогда подпись не рисуется. */
+/** Статус готовности. Лобби его не отдаёт — тогда подпись статуса не рисуется. */
 export type PlayerSeatStatus = 'ready' | 'not-ready';
 
 export type PlayerSeatProps = {
@@ -10,30 +10,32 @@ export type PlayerSeatProps = {
   pal: TablePalette;
   /** Показываемое имя: никнейм или id игрока */
   name: string;
-  /** Подпись под именем: «Вы · хозяйка комнаты», «Приглашён по ссылке» */
+  /** Подпись под именем: «Вы», «В комнате» */
   caption: string;
   /** Статус готовности; без него подпись статуса не выводится */
   status?: PlayerSeatStatus;
-  /** Заполнять ли пустое место приглашением (для комнат, где ещё есть места) */
+  /** Пустое место: приглашение занять его */
   empty?: boolean;
   /** Инициал для аватара; для пустого места — «+» */
   avatar?: string;
+  /** Фон строки; по умолчанию pal.surfaceAlt */
+  bg?: string;
 };
 
 /** Цвет и текст статуса; null — статуса нет, к серверу его не придумываем. */
 function statusOf(pal: TablePalette, status: PlayerSeatStatus | undefined, empty?: boolean) {
   if (empty) return { color: pal.textMuted, label: '○ Свободно' };
-  if (status === 'ready') return { color: pal.accent, label: '✓ Готов' };
+  if (status === 'ready') return { color: palette.green, label: '✓ Готов' };
   if (status === 'not-ready') return { color: pal.textMuted, label: '○ Не готов' };
   return null;
 }
 
 /**
  * PlayerSeat — место игрока в лобби (17:34903, блок «За столом»).
- * Фон строки — pal.surfaceAlt: отдельного токена под полосу #f1e6f2 из макета
- * в палитре нет, а новый hex заводить нельзя.
+ * Строка 92px r12, аватар 62×62 r15 с фиолетовой рамкой, имя 23px, подпись 14px.
+ * Готовность не рисуем без данных сервера (см. комментарий в Lobby.tsx).
  */
-function PlayerSeatBase({ pal, name, caption, status, empty, avatar }: PlayerSeatProps) {
+function PlayerSeatBase({ pal, name, caption, status, empty, avatar, bg }: PlayerSeatProps) {
   const st = statusOf(pal, status, empty);
   return (
     <div
@@ -42,28 +44,28 @@ function PlayerSeatBase({ pal, name, caption, status, empty, avatar }: PlayerSea
         display: 'flex',
         alignItems: 'center',
         gap: 16,
-        height: 92,
+        minHeight: 92,
         padding: '0 14px',
         boxSizing: 'border-box',
-        borderRadius: radii.sm,
-        background: pal.surfaceAlt,
-        border: `1px solid ${empty ? pal.border : 'transparent'}`,
+        borderRadius: 12,
+        background: bg ?? pal.surfaceAlt,
+        border: `1px solid ${empty ? pal.border : pal.accent}`,
         opacity: empty ? 0.7 : 1,
       }}
     >
-      {/* Аватар 62×62: буква имени, без картинок — игроки их не загружают */}
+      {/* Аватар 62×62 r15: буква имени — игроки аватары не загружают */}
       <div
         aria-hidden="true"
         style={{
           width: 62,
           height: 62,
           flex: '0 0 62px',
-          borderRadius: '50%',
+          borderRadius: 15,
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
           background: empty ? 'transparent' : pal.surface,
-          border: `1px solid ${pal.border}`,
+          border: `1px solid ${pal.accent}`,
           fontFamily: fonts.display,
           fontSize: 26,
           fontWeight: 700,
@@ -73,12 +75,13 @@ function PlayerSeatBase({ pal, name, caption, status, empty, avatar }: PlayerSea
         {avatar ?? (empty ? '+' : name.slice(0, 1).toUpperCase())}
       </div>
 
-      <div style={{ minWidth: 0, flex: 1 }}>
+      <div style={{ minWidth: 0, flex: 1, overflow: 'hidden' }}>
         <div
           style={{
             fontFamily: fonts.body,
-            fontSize: 20,
+            fontSize: 23,
             fontWeight: 800,
+            lineHeight: '28.75px',
             color: empty ? pal.textMuted : pal.text,
             whiteSpace: 'nowrap',
             overflow: 'hidden',
@@ -89,8 +92,10 @@ function PlayerSeatBase({ pal, name, caption, status, empty, avatar }: PlayerSea
         </div>
         <div
           style={{
-            fontFamily: fonts.mono,
-            fontSize: typeScale.body,
+            fontFamily: fonts.body,
+            fontSize: 14,
+            fontWeight: 500,
+            lineHeight: '17.5px',
             color: pal.textMuted,
             whiteSpace: 'nowrap',
             overflow: 'hidden',
@@ -102,15 +107,7 @@ function PlayerSeatBase({ pal, name, caption, status, empty, avatar }: PlayerSea
       </div>
 
       {st ? (
-        <div
-          style={{
-            fontFamily: fonts.body,
-            fontSize: typeScale.bodyLg,
-            fontWeight: 700,
-            color: st.color,
-            whiteSpace: 'nowrap',
-          }}
-        >
+        <div style={{ fontFamily: fonts.body, fontSize: 16, fontWeight: 800, color: st.color, whiteSpace: 'nowrap' }}>
           {st.label}
         </div>
       ) : null}

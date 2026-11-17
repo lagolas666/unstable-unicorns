@@ -1,0 +1,86 @@
+{
+  "steps": [
+    {
+      "step": "1920x1080: заголовок",
+      "ok": true,
+      "detail": "Соберите компанию. Потеряйте доверие."
+    },
+    {
+      "step": "1920x1080: тема dark",
+      "ok": true,
+      "detail": "uu_theme_mode=dark"
+    },
+    {
+      "step": "1920x1080: тема rainbow",
+      "ok": true,
+      "detail": "uu_theme_mode=rainbow"
+    },
+    {
+      "step": "1920x1080: комната создана",
+      "ok": true,
+      "detail": "строк комнат: 16"
+    },
+    {
+      "step": "1920x1080: вход в комнату",
+      "ok": true,
+      "detail": "бейдж «Вы в комнате» виден"
+    },
+    {
+      "step": "1920x1080: места за столом",
+      "ok": true,
+      "detail": "мест: 6"
+    },
+    {
+      "step": "1920x1080: футер RTT",
+      "ok": true,
+      "detail": "● Подключено · 89 мс"
+    },
+    {
+      "step": "1920x1080: без гор. скролла (вне AppBar)",
+      "ok": true,
+      "detail": "scrollWidth=1920, innerWidth=1920"
+    },
+    {
+      "step": "390x844: заголовок",
+      "ok": true,
+      "detail": "Соберите компанию. Потеряйте доверие."
+    },
+    {
+      "step": "390x844: тема dark",
+      "ok": true,
+      "detail": "uu_theme_mode=dark"
+    },
+    {
+      "step": "390x844: тема rainbow",
+      "ok": true,
+      "detail": "uu_theme_mode=rainbow"
+    },
+    {
+      "step": "390x844: комната создана",
+      "ok": true,
+      "detail": "строк комнат: 17"
+    },
+    {
+      "step": "390x844: вход в комнату",
+      "ok": true,
+      "detail": "бейдж «Вы в комнате» виден"
+    },
+    {
+      "step": "390x844: места за столом",
+      "ok": true,
+      "detail": "мест: 6"
+    },
+    {
+      "step": "390x844: футер RTT",
+      "ok": true,
+      "detail": "● Подключено · 71 мс"
+    },
+    {
+      "step": "390x844: без гор. скролла (вне AppBar)",
+      "ok": true,
+      "detail": "scrollWidth=390, innerWidth=390"
+    }
+  ],
+  "console_errors": [],
+  "page_errors": []
+}

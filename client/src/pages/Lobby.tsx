@@ -1,32 +1,36 @@
 /**
- * Лобби: список комнат, создание, вход и запуск игры.
- * Логика сетевых запросов и разметка карточки комнаты разделены:
- *   - здесь REST-вызовы /api/lobby/* и POST /api/game, состояние и ошибки;
- *   - разметка мест игроков — components/lobby/RoomCard.tsx и PlayerSeat.tsx,
- *     чтобы её можно было проверить в SSR без сети.
+ * Лобби по кадру Figma 17:34903 «Радужная · Лобби» (1920×1080).
+ * Логика сетевых запросов и разметка разделены: здесь REST-вызовы /api/lobby/*
+ * и POST /api/game, состояние и ошибки; строки мест — components/lobby/.
  *
- * Почему здесь нет socket-событий (задача 6c): комнаты лобби живут в
- * server/src/lobbyStore.ts, а игры — в server/src/gameStore.ts. Это РАЗНЫЕ
- * хранилища, поля gameId у комнаты нет, поэтому join_game по id комнаты дал бы
- * GAME_NOT_FOUND:
+ * Почему здесь нет socket-событий: комнаты лобби живут в server/src/lobbyStore.ts,
+ * а игры — в server/src/gameStore.ts. Это РАЗНЫЕ хранилища, поля gameId у комнаты
+ * нет, поэтому join_game по id комнаты дал бы GAME_NOT_FOUND:
  *   - членство в комнате — REST /api/lobby/*;
  *   - запуск игры — POST /api/game и переход в /room/:gameId;
  *   - вся работа с игрой через сокеты — на странице GameRoom.
  *
- * Чего в этом экране намеренно нет: готовности игроков и настроек партии
- * (наборы карт, лимит руки). В макете 17:34903 они есть, но lobbyStore их не
- * хранит и routes/lobby.ts их не принимает — рисовать заглушки за данные нельзя.
+ * Чего в этом экране НАМЕРЕННО нет (рисовать заглушки за данные нельзя):
+ *   - готовность игроков («✓ Готов» из макета) — lobbyStore её не хранит;
+ *   - настройки партии (количество игроков, наборы карт, цель победы,
+ *     лимит руки) — routes/lobby.ts их не принимает и gameStore не читает.
+ * Блок «Правила комнаты» показан с честной пометкой о неподдерживаемых полях.
+ * Кнопка макета «Готов» заменена реальным действием «Начать игру».
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Box, TextField } from '@mui/material';
+import { Alert, Box, TextField, Typography } from '@mui/material';
 import { Link, useNavigate } from 'react-router-dom';
 import type { CreateGameResponse, LobbyRoom } from '../types/socket';
 import { getKnownNicknames, getNickname, getPlayerId, rememberNickname, setNickname } from '../utils/identity';
 import { getServerOrigin } from '../utils/serverOrigin';
-import { fonts, palette, radii, shadows, typeScale } from '../theme/tokens';
+import { fonts, homeDark, homeMenu, palette } from '../theme/tokens';
 import { usePalette } from '../hooks/usePalette';
+import { useThemeMode } from '../hooks/useThemeMode';
+import { useRtt } from '../hooks/useRtt';
 import { StoneButton } from '../components/ui';
+import PlayerSeat from '../components/lobby/PlayerSeat';
 import RoomCard from '../components/lobby/RoomCard';
+import woodTable from '../assets/home/wood-table.png';
 
 /** Сколько игроков минимум нужно, чтобы создать игру в gameStore. */
 const MIN_PLAYERS = 2;
@@ -34,8 +38,19 @@ const MIN_PLAYERS = 2;
 /** Интервал обновления списка комнат, мс. */
 const ROOMS_POLL_MS = 4000;
 
+/** Радужная лессировка дерева (слои 17:34900/17:35026) — как на Home. */
+const glaze = `linear-gradient(90deg, ${homeMenu.rainbow.join(', ')})`;
+
+/** Обводка аватара и рамок мест: #9951ce из макета. */
+const LILAC = palette.atlasLilac;
+const VIOLET = palette.atlasViolet;
+
 export default function LobbyPage() {
   const pal = usePalette();
+  const { mode, setMode } = useThemeMode();
+  const dark = mode === 'dark';
+  const rtt = useRtt();
+
   const [rooms, setRooms] = useState<LobbyRoom[]>([]);
   const [roomName, setRoomName] = useState('');
   const [nicknameInput, setNicknameInput] = useState<string>(() => getNickname());
@@ -157,124 +172,364 @@ export default function LobbyPage() {
   );
 
   const shareLink = createdGameId ? `${window.location.origin}/room/${createdGameId}` : '';
-  /** Известные никнеймы с этого браузера; у остальных игроков имени может не быть. */
-  const nicknames = getKnownNicknames();
 
-  /** Панель по макету: кремовая подложка, бронзовая рамка, радиус 18. */
-  const panel: React.CSSProperties = {
-    background: palette.atlasCream,
-    borderRadius: 18,
-    boxShadow: shadows.card,
-    border: `1px solid ${palette.atlasBronze}`,
-    padding: 20,
+  /** Комната, в которую я вошёл на этом экране; она задаёт контент «За столом». */
+  const myRoom = rooms.find((r) => r.id === joinedRoom) ?? null;
+  const nicknames = getKnownNicknames();
+  /** Пустые места рисуем по факту maxPlayers, но не более 6 — как в макете. */
+  const seats = myRoom ? Math.min(Math.max(myRoom.maxPlayers, myRoom.players.length), 6) : 0;
+
+  /** Цвета сцены по режиму темы: значения кадра 17:34903 или тёмный вариант Home. */
+  const scene = {
+    ink: dark ? homeDark.ink : palette.atlasInk,
+    muted: dark ? homeDark.muted : palette.atlasMuted,
+    violet: dark ? homeDark.violet : VIOLET,
+    dim: homeDark.dim,
+    rivetBg: dark ? homeDark.rivetBg : 'linear-gradient(135deg, #ffffff, #ead6a3)',
+    rivetBorder: dark ? homeDark.rivetBorder : homeMenu.rivetEdge,
   };
 
   return (
-    <Box sx={{ p: { xs: 1, md: 2 }, fontFamily: fonts.body, color: palette.atlasInk, maxWidth: 1120, mx: 'auto' }}>
-      {/* Шапка лобби по макету 17:34903: дисплейный заголовок и фиолетовая подпись режима */}
-      <div style={{ marginBottom: 16 }}>
-        <div style={{ fontFamily: fonts.display, fontWeight: 700, fontSize: 40, lineHeight: 1.1, color: palette.atlasInk }}>
-          Игровые комнаты
-        </div>
+    <Box sx={{ width: '100%', minWidth: 0 }}>
+      {/* ── Сцена: дерево + лессировка (17:35027/17:35026) ── */}
+      <Box sx={{ position: 'relative', overflow: 'hidden', minHeight: 'calc(100vh - 168px)' }}>
+        <img
+          src={woodTable}
+          alt=""
+          style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover' }}
+        />
+        <div style={{ position: 'absolute', inset: 0, background: glaze, opacity: dark ? 0.3 : 0.9 }} />
+        {dark && <div style={{ position: 'absolute', inset: 0, background: scene.dim }} />}
+
+        {/* ── Стол: борт (17:35025) → кромка (17:35024) → сукно (17:35023) ── */}
         <div
           style={{
-            fontFamily: fonts.body,
-            fontSize: typeScale.tiny,
-            fontWeight: 800,
-            letterSpacing: '0.12em',
-            textTransform: 'uppercase',
-            color: palette.atlasViolet,
-            marginTop: 4,
+            position: 'absolute',
+            left: 24,
+            right: 24,
+            top: 10,
+            bottom: 10,
+            borderRadius: homeMenu.boardRadius,
+            background: dark
+              ? homeDark.boardBg
+              : `linear-gradient(111.44deg, ${homeMenu.rainbow.map((c, i) => `${c} ${i * 20}%`).join(', ')})`,
+            border: `3px solid ${dark ? homeDark.boardBorder : homeMenu.boardEdge}`,
+            boxSizing: 'border-box',
+            boxShadow: `${dark ? homeDark.boardShadow : homeMenu.boardShadow}, ${dark ? homeDark.boardInset : homeMenu.boardInset}`,
           }}
-        >
-          Соберите компанию · {rooms.length} {rooms.length === 1 ? 'комната' : 'комнат'}
-        </div>
-      </div>
-
-      {/* Создание комнаты и никнейм */}
-      <div style={{ ...panel, display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap', marginBottom: 16 }}>
-        <TextField
-          label="Ваш никнейм"
-          value={nicknameInput}
-          onChange={(e) => setNicknameInput(e.target.value)}
-          size="small"
         />
-        <TextField
-          label="Название новой комнаты"
-          value={roomName}
-          onChange={(e) => setRoomName(e.target.value)}
-          size="small"
-        />
-        <StoneButton variant="primary" onClick={() => void createRoom()} disabled={busy || !roomName.trim()}>
-          Создать комнату
-        </StoneButton>
-        <StoneButton variant="ghost" onClick={() => void fetchRooms()} disabled={busy}>
-          Обновить список
-        </StoneButton>
-      </div>
-
-      {error && (
-        <Alert severity="error" sx={{ mb: 2, borderRadius: `${radii.md}px` }} onClose={() => setError(null)}>
-          {error}
-        </Alert>
-      )}
-
-      {/* Список комнат: карточка на каждую, места — отдельными строками */}
-      {rooms.length === 0 ? (
-        <div style={{ ...panel, textAlign: 'center' }}>
-          <div style={{ fontFamily: fonts.display, fontSize: 24, fontWeight: 700 }}>Комнат пока нет</div>
-          <div style={{ marginTop: 6, color: pal.textMuted }}>Создайте первую комнату, чтобы начать партию</div>
-        </div>
-      ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          {rooms.map((r) => (
-            <RoomCard
-              key={r.id}
-              pal={pal}
-              room={r}
-              mePlayerId={playerId.current}
-              nicknames={nicknames}
-              myNickname={nicknameInput}
-              joined={joinedRoom === r.id}
-              busy={busy}
-              minPlayers={MIN_PLAYERS}
-              onJoin={joinRoom}
-              onStart={startGame}
-            />
-          ))}
-        </div>
-      )}
-
-      {createdGameId && (
-        <section
+        <div
           style={{
-            ...panel,
-            marginTop: 24,
-            borderTop: `3px solid ${pal.accent}`,
-            boxShadow: shadows.card,
+            position: 'absolute',
+            left: 38,
+            right: 38,
+            top: 24,
+            bottom: 24,
+            borderRadius: homeMenu.inlayRadius,
+            background: dark ? homeDark.inlayBg : palette.atlasInlay,
+            border: `2px solid ${dark ? homeDark.inlayBorder : LILAC}`,
+            boxSizing: 'border-box',
+          }}
+        />
+        <Box
+          sx={{
+            position: 'relative',
+            margin: { xs: '12px 16px', md: '38px 52px' },
+            padding: { xs: '12px', md: '36px' },
+            borderRadius: `${homeMenu.feltRadius}px`,
+            background: dark
+              ? homeDark.feltBg
+              : `linear-gradient(115.37deg, ${homeMenu.feltTop}, ${homeMenu.feltBottom})`,
+            border: `3px solid ${dark ? homeDark.feltBorder : homeMenu.feltEdge}`,
+            boxSizing: 'border-box',
+            boxShadow: dark ? homeDark.feltShadow : homeMenu.feltInset,
+            fontFamily: fonts.body,
+            color: scene.ink,
           }}
         >
-          <div style={{ fontFamily: fonts.display, fontSize: 26, fontWeight: 700 }}>Игра создана</div>
-          <div style={{ color: pal.textMuted, marginBottom: 12 }}>
-            Ссылка для остальных игроков (id игры: {createdGameId})
-          </div>
-          <Box sx={{ display: 'flex', gap: 1, alignItems: 'center', flexWrap: 'wrap' }}>
-            <TextField value={shareLink} size="small" fullWidth inputProps={{ readOnly: true }} />
-            <StoneButton variant="ghost" onClick={() => void navigator.clipboard?.writeText(shareLink)}>
-              Скопировать
-            </StoneButton>
-            <StoneButton variant="primary" onClick={() => navigate(`/room/${createdGameId}`)}>
-              Войти в игру
+          {/* ── Верхняя панель (17:34908): марка, профиль, плашка темы ── */}
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 3, flexWrap: 'wrap' }}>
+            <Box sx={{ minWidth: 0 }}>
+              <Typography sx={{ fontFamily: fonts.display, fontWeight: 700, fontSize: 34, lineHeight: '42.5px', color: scene.ink }}>
+                Неудержимые единорожки
+              </Typography>
+              <Typography sx={{ fontWeight: 500, fontSize: 12, lineHeight: '15px', letterSpacing: '1.4px', color: scene.violet }}>
+                КОМНАТА СЕРАФИНЫ · ПОДГОТОВКА ПАРТИИ
+              </Typography>
+            </Box>
+            <Box sx={{ flex: 1 }} />
+            <TextField
+              label="Никнейм"
+              value={nicknameInput}
+              onChange={(e) => setNicknameInput(e.target.value)}
+              size="small"
+              sx={{ width: 200, bgcolor: 'transparent' }}
+            />
+            <Typography sx={{ fontWeight: 800, fontSize: 18, lineHeight: '22.5px', color: scene.ink, whiteSpace: 'nowrap' }}>
+              {nicknameInput.trim() || 'Игрок'} · в сети
+            </Typography>
+            {/* Плашка темы (17:34913): чипы 138×36 r20 — как на Home */}
+            <Box
+              sx={{
+                display: 'flex',
+                alignItems: 'center',
+                p: '5px',
+                gap: '4px',
+                borderRadius: '24px',
+                bgcolor: dark ? homeDark.pillBg : homeMenu.pillBg,
+                boxShadow: dark ? homeDark.pillShadow : '0 2px 8px rgba(84, 67, 43, 0.18)',
+              }}
+            >
+              <Box
+                onClick={() => setMode('dark')}
+                data-testid="lobby-theme-dark"
+                sx={{
+                  width: 138,
+                  height: 36,
+                  borderRadius: `${homeMenu.themeOptionRadius}px`,
+                  bgcolor: dark ? homeDark.pillActiveDark : homeMenu.pillBg,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  cursor: 'pointer',
+                }}
+              >
+                <Typography sx={{ fontWeight: 800, fontSize: 15, lineHeight: '18.75px', color: dark ? palette.atlasCream : scene.muted }}>
+                  ☾ Мрачная
+                </Typography>
+              </Box>
+              <Box
+                onClick={() => setMode('rainbow')}
+                data-testid="lobby-theme-rainbow"
+                sx={{
+                  width: 138,
+                  height: 36,
+                  borderRadius: `${homeMenu.themeOptionRadius}px`,
+                  background: dark ? homeDark.pillInactive : `linear-gradient(90deg, ${homeMenu.rainbow.join(', ')})`,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  cursor: 'pointer',
+                }}
+              >
+                <Typography sx={{ fontWeight: 800, fontSize: 15, lineHeight: '18.75px', color: dark ? scene.ink : palette.atlasInk }}>
+                  ✦ Радужная
+                </Typography>
+              </Box>
+            </Box>
+          </Box>
+
+          {/* ── Заголовок комнаты (17:34918) ── */}
+          <Box sx={{ mt: '22px', display: 'flex', alignItems: 'flex-end', gap: 3, flexWrap: 'wrap' }}>
+            <Box sx={{ minWidth: 0, flex: '1 1 320px' }}>
+              <Typography sx={{ fontFamily: fonts.display, fontWeight: 700, fontSize: { xs: 34, md: 48 }, lineHeight: { xs: '44px', md: '60px' }, color: scene.ink }}>
+                Соберите компанию. Потеряйте доверие.
+              </Typography>
+              <Typography sx={{ mt: '6px', fontWeight: 500, fontSize: 18, lineHeight: '22.5px', color: scene.muted }}>
+                Настройте партию и дождитесь готовности друзей.
+              </Typography>
+            </Box>
+            <Link
+              to="/"
+              style={{
+                fontFamily: fonts.body,
+                fontWeight: 800,
+                fontSize: 18,
+                lineHeight: '22.5px',
+                color: scene.violet,
+                textDecoration: 'none',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              ← Главное меню
+            </Link>
+          </Box>
+
+          {/* ── Две колонны: «За столом» (17:34923) и «Комнаты» + «Правила» (17:34951) ── */}
+          <Box sx={{ mt: '40px', display: 'flex', gap: { xs: 2, md: 8 }, flexWrap: 'wrap', alignItems: 'flex-start' }}>
+            {/* Левая колонна: места игроков — только фактический состав */}
+            <Box sx={{ flex: '1 1 340px', minWidth: 0 }}>
+              <Box sx={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                <Typography sx={{ fontFamily: fonts.display, fontWeight: 700, fontSize: 32, lineHeight: '40px', color: scene.ink }}>
+                  За столом
+                </Typography>
+                <Typography sx={{ fontWeight: 800, fontSize: 18, lineHeight: '22.5px', color: scene.violet }}>
+                  {myRoom ? `${myRoom.players.length}/${myRoom.maxPlayers} игрока` : '—'}
+                </Typography>
+              </Box>
+              <Box sx={{ mt: '16px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+                {!myRoom && (
+                  <Typography sx={{ fontWeight: 500, fontSize: 16, lineHeight: '20px', color: scene.muted }}>
+                    Войдите в комнату справа — её места появятся здесь.
+                  </Typography>
+                )}
+                {myRoom &&
+                  Array.from({ length: seats }, (_, i) => {
+                    const pid = myRoom.players[i];
+                    if (!pid) {
+                      return <PlayerSeat key={`empty-${i}`} pal={pal} bg={dark ? pal.surfaceAlt : '#f1e6f2'} name="Свободное место" caption="Ждём игрока" empty />;
+                    }
+                    const isMe = pid === playerId.current;
+                    const name = nicknames[pid] || (isMe ? nicknameInput.trim() || 'Вы' : `Игрок ${pid.slice(0, 6)}`);
+                    return <PlayerSeat key={pid} pal={pal} bg={dark ? pal.surfaceAlt : '#f1e6f2'} name={name} caption={isMe ? 'Вы' : 'В комнате'} />;
+                  })}
+              </Box>
+            </Box>
+
+            {/* Правая колонна: список комнат (реальные действия) + честный блок правил */}
+            <Box sx={{ flex: '1.2 1 420px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: '24px' }}>
+              <Box>
+                <Box sx={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                  <Typography sx={{ fontFamily: fonts.display, fontWeight: 700, fontSize: 32, lineHeight: '40px', color: scene.ink }}>
+                    Комнаты
+                  </Typography>
+                  <Typography sx={{ fontWeight: 800, fontSize: 18, lineHeight: '22.5px', color: scene.violet }}>
+                    {rooms.length} {rooms.length === 1 ? 'комната' : 'комнат'}
+                  </Typography>
+                </Box>
+                <Box sx={{ mt: '12px', display: 'flex', gap: 1.5, flexWrap: 'wrap' }}>
+                  <TextField
+                    label="Название новой комнаты"
+                    value={roomName}
+                    onChange={(e) => setRoomName(e.target.value)}
+                    size="small"
+                    sx={{ width: 240, bgcolor: 'transparent' }}
+                  />
+                  <StoneButton variant="primary" onClick={() => void createRoom()} disabled={busy || !roomName.trim()}>
+                    Создать комнату
+                  </StoneButton>
+                </Box>
+                <Box sx={{ mt: '16px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+                  {rooms.length === 0 ? (
+                    <Typography sx={{ fontWeight: 500, fontSize: 16, lineHeight: '20px', color: scene.muted }}>
+                      Комнат пока нет — создайте первую.
+                    </Typography>
+                  ) : (
+                    rooms.map((r) => (
+                      <RoomCard
+                        key={r.id}
+                        pal={pal}
+                        room={r}
+                        mePlayerId={playerId.current}
+                        busy={busy}
+                        minPlayers={MIN_PLAYERS}
+                        bg={dark ? pal.surfaceAlt : '#f1e6f2'}
+                        onJoin={(id) => void joinRoom(id)}
+                        onStart={(room) => void startGame(room)}
+                      />
+                    ))
+                  )}
+                </Box>
+              </Box>
+
+              {/* Блок «Правила комнаты» (17:34951): вёрстка заголовка из макета,
+                  контента у lobby API нет — поэтому явная пометка вместо фальшивых настроек */}
+              <Box sx={{ pt: '4px' }}>
+                <Box sx={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                  <Typography sx={{ fontFamily: fonts.display, fontWeight: 700, fontSize: 32, lineHeight: '40px', color: scene.ink }}>
+                    Правила комнаты
+                  </Typography>
+                  <Typography sx={{ fontWeight: 500, fontSize: 13, lineHeight: '16.25px', color: scene.violet }}>
+                    Меняет хозяйка комнаты
+                  </Typography>
+                </Box>
+                <Alert
+                  severity="info"
+                  variant="outlined"
+                  data-testid="lobby-rules-unsupported"
+                  sx={{ mt: '16px', maxWidth: 560, borderRadius: '9px' }}
+                >
+                  Настройки партии (количество игроков, наборы карт, цель победы, лимит руки)
+                  появятся, когда сервер начнёт их хранить — сейчас lobby API их не поддерживает,
+                  поэтому показывать переключатели нельзя.
+                </Alert>
+              </Box>
+            </Box>
+          </Box>
+
+          {/* ── Пригласить и подготовиться (17:35004): реальные данные и действия ── */}
+          <Box sx={{ mt: '36px', display: 'flex', alignItems: 'center', gap: 3, flexWrap: 'wrap' }}>
+            <Box sx={{ minWidth: 0 }}>
+              <Typography sx={{ fontWeight: 800, fontSize: 14, lineHeight: '17.5px', letterSpacing: '0.02em', color: scene.violet }}>
+                ПРИГЛАСИТЬ ДРУЗЕЙ
+              </Typography>
+              <Box sx={{ display: 'flex', alignItems: 'baseline', gap: 2, flexWrap: 'wrap' }}>
+                <Typography sx={{ fontWeight: 800, fontSize: 25, lineHeight: '31.25px', color: scene.ink }}>
+                  Комната: {myRoom?.name ?? '—'}
+                </Typography>
+                {shareLink ? (
+                  <StoneButton variant="ghost" onClick={() => void navigator.clipboard?.writeText(shareLink)}>
+                    Скопировать ссылку ↗
+                  </StoneButton>
+                ) : (
+                  <Typography sx={{ fontWeight: 500, fontSize: 14, color: scene.muted }}>
+                    Ссылка появится после старта партии
+                  </Typography>
+                )}
+              </Box>
+            </Box>
+            <Box sx={{ flex: 1 }} />
+            {error ? (
+              <Alert severity="error" onClose={() => setError(null)} sx={{ borderRadius: '9px' }}>
+                {error}
+              </Alert>
+            ) : (
+              <Typography sx={{ fontWeight: 500, fontSize: 16, lineHeight: '20px', color: scene.muted }}>
+                {myRoom
+                  ? `В комнате ${myRoom.players.length} из ${myRoom.maxPlayers} · старт по кнопке справа`
+                  : 'Войдите в комнату или создайте новую'}
+              </Typography>
+            )}
+            {myRoom && (
+              <StoneButton variant="ghost" onClick={() => void joinRoom(myRoom.id)} disabled={busy}>
+                Покинуть
+              </StoneButton>
+            )}
+            <StoneButton
+              variant="primary"
+              onClick={() => myRoom && void startGame(myRoom)}
+              disabled={busy || !myRoom || myRoom.players.length < MIN_PLAYERS}
+              hint={myRoom && myRoom.players.length < MIN_PLAYERS ? 'нужно от 2 игроков' : undefined}
+            >
+              Начать игру
             </StoneButton>
           </Box>
-        </section>
-      )}
 
-      <div style={{ marginTop: 20 }}>
-        <Link to="/" style={{ color: pal.accent, fontWeight: 700 }}>
-          ← На главную
-        </Link>
-      </div>
+          {/* ── Футер сцены (17:35018): слева девиз, справа измеренный RTT ── */}
+          <Box sx={{ mt: '28px', display: 'flex', justifyContent: 'space-between', gap: 2, flexWrap: 'wrap' }}>
+            <Typography sx={{ fontWeight: 500, fontSize: 13, lineHeight: '16.25px', color: scene.muted }}>
+              Собери семерых. Предай остальных.
+            </Typography>
+            <Typography data-testid="lobby-footer-status" sx={{ fontWeight: 500, fontSize: 13, lineHeight: '16.25px', color: scene.muted, whiteSpace: 'nowrap' }}>
+              {rtt === null ? '● Нет связи' : `● Подключено · ${rtt} мс`}
+            </Typography>
+          </Box>
+        </Box>
+
+        {/* ── Заклёпки по углам борта (17:34904..17:34907) ── */}
+        {[
+          { key: 'tl', side: 'left' as const, top: false },
+          { key: 'tr', side: 'right' as const, top: false },
+          { key: 'bl', side: 'left' as const, top: true },
+          { key: 'br', side: 'right' as const, top: true },
+        ].map((r) => (
+          <Box
+            key={r.key}
+            sx={{
+              position: 'absolute',
+              [r.side]: 41,
+              [r.top ? 'bottom' : 'top']: 28,
+              width: { xs: 20, md: 28 },
+              height: { xs: 20, md: 28 },
+              borderRadius: '50%',
+              background: scene.rivetBg,
+              border: `2px solid ${scene.rivetBorder}`,
+              boxShadow: `0 8px 18px rgba(96, 71, 117, 0.21), inset 0 2px 2px rgba(255, 255, 255, 0.25)`,
+              display: { xs: 'none', md: 'block' },
+            }}
+          />
+        ))}
+      </Box>
     </Box>
   );
 }
