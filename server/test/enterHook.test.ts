@@ -26,6 +26,7 @@ import * as path from 'path';
 import { games } from '../src/gameStore';
 import { playCard, resolvePendingNow } from '../src/gameService';
 import { EventBus } from '../src/engine/events';
+import * as executor from '../src/engine/executor';
 
 const CATALOG_PATH = path.join(__dirname, '..', 'data', 'catalog.v2.json');
 const rawCatalog = JSON.parse(fs.readFileSync(CATALOG_PATH, 'utf8'));
@@ -70,6 +71,34 @@ function mkState(over: any = {}) {
 function entryOf(state: any) {
   const id = 'g-enter-' + Math.random().toString(36).slice(2);
   games.set(id, { state, bus: new EventBus(), logs: [], pending: null as any } as any);
+  return id;
+}
+
+async function seedEffectGeneratedAwaitChoice(): Promise<string> {
+  const state = mkState();
+  state.cards.pm = {
+    id: 'pm',
+    type: 'basic_unicorn',
+    name: 'Кукловод',
+    effects: [{
+      trigger: 'on_enter_stable',
+      actions: [
+        { kind: 'discard', target: { scope: 'self', zone: 'hand', quantity: { value: 1 } } },
+        {
+          kind: 'force_discard',
+          requires_success_of_previous: true,
+          target: { scope: 'other', zone: 'hand', quantity: { value: 2 } },
+        },
+      ],
+    }],
+  };
+  state.players[0].hand = ['pm', 'a'];
+  state.players[1].hand = ['x', 'y', 'z'];
+  for (const cardId of ['a', 'x', 'y', 'z']) state.cards[cardId] = filler(cardId);
+  const id = entryOf(state);
+  const result = await playCard(id, 'p1', 'pm');
+  expect(result.ok).toBe(true);
+  expect(games.get(id)!.pending).toMatchObject({ kind: 'await_choice', chooserId: 'p2' });
   return id;
 }
 
@@ -357,6 +386,77 @@ describe('Карты без английского имени в каталог�
     expect(logged).toBe(true);
 
     disposeEntry(id);
+  });
+
+  it('H2a effect-generated await_choice commits once and publishes only committed state', async () => {
+    const id = await seedEffectGeneratedAwaitChoice();
+    const live = games.get(id)!;
+    const beforeRevision = live.revision ?? 0;
+    const publications: Array<{ event: string; payload: any; revision: number | undefined }> = [];
+    const io = {
+      to: (room: string) => ({
+        emit: (event: string, payload: any) => {
+          expect(room).toBe(`game:${id}`);
+          publications.push({ event, payload, revision: games.get(id)?.revision });
+        },
+      }),
+    };
+
+    const result = await resolvePendingNow(id, { byPlayerId: 'p2', cardId: 'y' }, io);
+
+    expect(result.ok).toBe(true);
+    const committed = games.get(id)!;
+    expect(committed.revision).toBe(beforeRevision + 1);
+    expect(committed.pending).toBeNull();
+    expect(committed.state.players[1].hand).toEqual(['x', 'z']);
+    expect(committed.state.players[1].discard).toEqual(['y']);
+    expect(committed.state.players[1].discard.filter(cardId => cardId === 'y')).toHaveLength(1);
+    expect(publications.map(publication => publication.event)).toEqual(['state_update', 'pending_update', 'logs_update']);
+    expect(publications.every(publication => publication.revision === committed.revision)).toBe(true);
+    expect(publications[0].payload).toBe(committed.state);
+    expect(publications[1].payload).toBeNull();
+    disposeEntry(id);
+  });
+
+  it('H2b effect-generated await_choice rolls back the chosen-card mutation on resolver failure', async () => {
+    const id = await seedEffectGeneratedAwaitChoice();
+    const live = games.get(id)!;
+    const before = {
+      state: structuredClone(live.state),
+      pending: structuredClone(live.pending),
+      logs: structuredClone(live.logs),
+      revision: live.revision,
+      pendingTimeout: live.pendingTimeout,
+    };
+    const publications: string[] = [];
+    const io = { to: () => ({ emit: (event: string) => publications.push(event) }) };
+    const originalIntercept = executor.maybeInterceptMagicToHand;
+    let chosenCardMutationObserved = false;
+    const interceptSpy = jest.spyOn(executor, 'maybeInterceptMagicToHand').mockImplementation((ctx, player, cardId) => {
+      originalIntercept(ctx, player, cardId);
+      chosenCardMutationObserved = !player.hand.includes(cardId) && player.discard.includes(cardId);
+      if (chosenCardMutationObserved) throw new Error('injected failure after await_choice resolver mutation');
+    });
+    const consoleError = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    try {
+      const result = await resolvePendingNow(id, { byPlayerId: 'p2', cardId: 'y' }, io);
+
+      expect(chosenCardMutationObserved).toBe(true);
+      expect(result.ok).toBe(false);
+      expect(consoleError).toHaveBeenCalled();
+      expect(games.get(id)).toBe(live);
+      expect(live.state).toEqual(before.state);
+      expect(live.pending).toEqual(before.pending);
+      expect(live.logs).toEqual(before.logs);
+      expect(live.revision).toBe(before.revision);
+      expect(live.pendingTimeout).toBe(before.pendingTimeout);
+      expect(publications).toEqual([]);
+    } finally {
+      interceptSpy.mockRestore();
+      consoleError.mockRestore();
+      disposeEntry(id);
+    }
   });
 
   it('H0 инвариант: карт HARDCODE-ONLY действительно нет в каталоге v2', () => {

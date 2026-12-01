@@ -8,6 +8,9 @@ import CardModel from '../models/Card';
 import { applyCanReactFlagsToDict } from '../data/canReactFlags';
 import { loadCatalogFixture } from '../data/catalog';
 import { isNurseryOnly, isUnicornCard, cardMatchesGroup } from '../engine/unicornTypes';
+import { runGameTransaction } from '../engine/gameTransaction';
+import { createGameFlow, isPlaytestMvpBasicCard, isPlaytestMvpNurseryCard, isPlaytestMvpState } from '../engine/gameFlow';
+import { MAX_PLAYERS } from '../game/config';
 
 // In-memory game storage for prototype
 type LogEntry = { t: number; type: 'draw' | 'play' | 'end' | 'react' | 'discard' | 'turn_start_effect' | 'trigger_effect' | 'debug'; playerId?: string; details?: any };
@@ -58,6 +61,15 @@ function gameOverGate(req: Request, res: Response, next: any) {
 }
 router.use(gameOverGate);
 
+// Playtest MVP intentionally has no instant-reaction actions.
+router.use('/:id/react', (req, res, next) => {
+  const entry = games.get(String(req.params.id));
+  if (entry && isPlaytestMvpState(entry.state)) {
+    return res.status(400).json({ code: 'action_not_available_in_playtest_mvp', message: 'Reactions are not available in playtest MVP' });
+  }
+  return next();
+});
+
 // Config defaults (can be moved to state/config later)
 
 
@@ -67,6 +79,7 @@ router.post('/', async (req, res) => {
   try {
     const { players } = req.body as { players: { id: string; deckCardIds?: string[]; seedTop?: string[] }[] };
     if (!players || players.length < 2) return res.status(400).json({ code: 'need_at_least_2_players',  message: 'Need at least 2 players' });
+    if (players.length > MAX_PLAYERS) return res.status(400).json({ code: 'too_many_players', message: `A game supports at most ${MAX_PLAYERS} players` });
 
     // Load all cards dictionary (optional DB)
     let cards: Card[] = [] as any;
@@ -149,12 +162,19 @@ router.post('/', async (req, res) => {
       const card: any = (dict as any)[cid];
       if (!isNurseryOnly(card)) continue;
       if (card?.active === false) continue;
+      if (req.body?.ruleset === 'playtest_mvp' && !isPlaytestMvpNurseryCard(card)) continue;
       const rawCount: any = card?.deck_count;
       const n = Number(rawCount);
       const count = Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 1;
       for (let i = 0; i < count; i++) nurseryIds.push(cid);
     }
 
+    const ruleset = req.body?.ruleset === 'playtest_mvp' ? 'playtest_mvp' : 'full_catalog';
+    if (ruleset === 'playtest_mvp') {
+      shared = shared.filter((cardId) => isPlaytestMvpBasicCard(dict[cardId]));
+      const eligibleNursery = nurseryIds.filter((cardId) => isPlaytestMvpNurseryCard(dict[cardId]));
+      nurseryIds.splice(0, nurseryIds.length, ...eligibleNursery);
+    }
     const state: GameState = {
       players: playerStates,
       turn: { currentPlayerId: playerStates[0].id, phase: 'begin_turn', has_drawn: false },
@@ -162,6 +182,7 @@ router.post('/', async (req, res) => {
       deck: shared,
       discard: [],
       nursery: nurseryIds,
+      ...(ruleset === 'playtest_mvp' ? { ruleset, flow: createGameFlow('active_turn', playerStates[0].id) } : {}),
     };
     const bus = new EventBus();
 
@@ -354,108 +375,162 @@ router.get('/:id/targetOptions', (req, res) => {
 // POST /api/game/:id/turnStart
 // resolve on_turn_start effects for current player; stays in begin_turn
 router.post('/:id/turnStart', async (req, res) => {
-  const entry = games.get(req.params.id);
+  const gameId = String(req.params.id);
+  const entry = games.get(gameId);
   if (!entry) return res.status(404).json({ code: 'game_not_found',  message: 'Game not found' });
-  const { state } = entry;
-  if (state.turn.phase !== 'begin_turn') {
+  if (entry.state.ruleset === 'playtest_mvp') return res.status(400).json({ code: 'action_not_available_in_playtest_mvp', message: 'Turn-start effects are not available in playtest MVP' });
+  if (entry.state.turn.phase !== 'begin_turn') {
     return res.status(400).json({ code: 'not_in_begin_turn',  message: 'Not in begin_turn' });
   }
-  const { ctx, current } = ctxFor(req.params.id)!;
-  const prompts = await triggerTurnStartEffects(ctx, current.id);
-  if (prompts.length > 0) {
-    entry.pending = { kind: 'prompt', actorId: current.id, prompts } as PendingPrompt;
-    try {
-      const io: any = (req.app as any).get('io');
-      io?.to?.(`game:${req.params.id}`)?.emit?.('pending_update', entry.pending);
-    } catch {}
+  if (!entry.state.players.some(player => player.id === entry.state.turn.currentPlayerId)) {
+    return res.status(400).json({ code: 'bad_request', message: 'Current player not found' });
   }
-  entry.logs.push({ t: Date.now(), type: 'play', playerId: current.id, details: { turnStartResolved: prompts.length === 0 } });
-  // Check win after start-of-turn effects
-  const winnerStart = checkWin(state);
-  // Победитель уже объявлен — не перезаписываем (winnerId = защёлка)
-  if (winnerStart && !(state as any).winnerId) (state as any).winnerId = winnerStart;
   try {
-    const io: any = (req.app as any).get('io');
-    io?.to?.(`game:${req.params.id}`)?.emit?.('state_update', state);
-    io?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', entry.logs.slice(-100));
-  } catch {}
-  return res.json({ state, pending: entry.pending });
+    const result = await runGameTransaction(gameId, async (working, transaction) => {
+      if (working.state.ruleset === 'playtest_mvp') throw { http: 400, code: 'action_not_available_in_playtest_mvp', message: 'Turn-start effects are not available in playtest MVP' };
+      if (working.state.turn.phase !== 'begin_turn') throw { http: 400, code: 'not_in_begin_turn', message: 'Not in begin_turn' };
+      const { ctx, current } = ctxFor(gameId, transaction)!;
+      if (!current) throw { http: 400, code: 'bad_request', message: 'Current player not found' };
+      const prompts = await triggerTurnStartEffects(ctx, current.id);
+      if (prompts.length > 0) {
+        working.pending = { kind: 'prompt', actorId: current.id, prompts } as PendingPrompt;
+        transaction.stagePublish(committed => {
+          try {
+            const io: any = (req.app as any).get('io');
+            io?.to?.(`game:${gameId}`)?.emit?.('pending_update', committed.pending);
+          } catch {}
+        });
+      }
+      working.logs.push({ t: Date.now(), type: 'play', playerId: current.id, details: { turnStartResolved: prompts.length === 0 } });
+      const winnerStart = checkWin(working.state);
+      if (winnerStart && !(working.state as any).winnerId) (working.state as any).winnerId = winnerStart;
+      transaction.stagePublish(committed => {
+        try {
+          const io: any = (req.app as any).get('io');
+          io?.to?.(`game:${gameId}`)?.emit?.('state_update', committed.state);
+          io?.to?.(`game:${gameId}`)?.emit?.('logs_update', committed.logs.slice(-100));
+        } catch {}
+      });
+      return { state: working.state, pending: working.pending };
+    });
+    return res.json(result);
+  } catch (error: any) {
+    const status = Number(error?.http) || 500;
+    if (status >= 500) {
+      console.error(error);
+      return res.status(500).json({ message: 'Internal server error' });
+    }
+    return res.status(status).json({ code: error?.code, message: error?.message || 'Request rejected' });
+  }
 });
 
 // POST /api/game/:id/draw -> официальный добор; вся логика в gameService.drawCard
 // (одна реализация на REST и socket, задача 6b-3c-1)
 router.post('/:id/draw', async (req, res) => {
-  const entry = games.get(String(req.params.id));
+  const gameId = String(req.params.id);
+  const entry = games.get(gameId);
   if (!entry) return res.status(404).json({ code: 'game_not_found',  message: 'Game not found' });
   // REST playerId не передаёт — подставляем текущего, чужие ходы отсекает сервис
   const playerId = String(req.body?.playerId || '') || entry.state.turn.currentPlayerId;
-  const result = await drawCard(String(req.params.id), playerId, { via: 'rest' });
-  if (!result.ok) {
-    // D1: extra несёт признак оконченной партии ({ gameOver, winnerId })
-    const payload: any = { message: result.message };
-    if (result.code) payload.code = result.code.toLowerCase();
-    if (result.extra) Object.assign(payload, result.extra);
-    return res.status(result.http).json(payload);
-  }
-  const state = result.state;
   try {
-    const io: any = (req.app as any).get('io');
-    io?.to?.(`game:${req.params.id}`)?.emit?.('state_update', state);
-    io?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', result.logs.slice(-100));
-  } catch {}
-  return res.json(state);
+    const state = await runGameTransaction(gameId, async (_working, transaction) => {
+      const result = await drawCard(gameId, playerId, { via: 'rest' }, transaction);
+      if (!result.ok) {
+        // Сервисный отказ должен выбросить транзакцию целиком, не фиксируя даже revision.
+        const error: any = new Error(result.message);
+        error.http = result.http;
+        error.code = result.code;
+        error.extra = result.extra;
+        throw error;
+      }
+      transaction.stagePublish(committed => {
+        try {
+          const io: any = (req.app as any).get('io');
+          io?.to?.(`game:${gameId}`)?.emit?.('state_update', committed.state);
+          io?.to?.(`game:${gameId}`)?.emit?.('logs_update', committed.logs.slice(-100));
+        } catch {}
+      });
+      return result.state;
+    });
+    return res.json(state);
+  } catch (error: any) {
+    const status = Number(error?.http ?? error?.status) || 500;
+    if (status >= 500) {
+      console.error(error);
+      return res.status(500).json({ message: 'Internal server error' });
+    }
+    // Сохраняем прежний REST-формат ошибок drawCard, включая дополнительные поля.
+    const payload: any = { message: error?.message || 'Request rejected' };
+    if (error?.code) payload.code = String(error.code).toLowerCase();
+    if (error?.extra) Object.assign(payload, error.extra);
+    return res.status(status).json(payload);
+  }
 });
 
 // POST /api/game/:id/turnStart/activate { sourceCardId: string, effectIdx: number, targets?: string[], targetPlayerId?: string }
 // Активирует опциональный on_turn_start эффект через кнопку на карте: ищет соответствующий промпт и создаёт окно реакции
 router.post('/:id/turnStart/activate', async (req, res) => {
-  const entry = games.get(req.params.id);
-  if (!entry) return res.status(404).json({ code: 'game_not_found',  message: 'Game not found' });
+  const gameId = String(req.params.id);
+  const entry = games.get(gameId);
+  if (!entry) return res.status(404).json({ code: 'game_not_found', message: 'Game not found' });
   const { state } = entry;
-  if (state.turn.phase !== 'begin_turn') return res.status(400).json({ code: 'not_in_begin_turn',  message: 'Not in begin_turn' });
-  if (!entry.pending || (entry.pending as any).kind !== 'prompt') return res.status(400).json({ code: 'no_pending_prompt',  message: 'No pending prompt' });
-  const pp = entry.pending as PendingPrompt;
+  if (state.turn.phase !== 'begin_turn') return res.status(400).json({ code: 'not_in_begin_turn', message: 'Not in begin_turn' });
+  if (!entry.pending || (entry.pending as any).kind !== 'prompt') return res.status(400).json({ code: 'no_pending_prompt', message: 'No pending prompt' });
+  const initialPending = entry.pending as PendingPrompt;
   const currentPid = state.turn.currentPlayerId;
-  if (pp.actorId !== currentPid) return res.status(403).json({ code: 'not_your_prompt',  message: 'Not your prompt' });
+  if (initialPending.actorId !== currentPid) return res.status(403).json({ code: 'not_your_prompt', message: 'Not your prompt' });
   const sourceCardId = String(req.body?.sourceCardId || '');
   const effectIdx = Number.isInteger(req.body?.effectIdx) ? Number(req.body.effectIdx) : -1;
-  if (!sourceCardId || effectIdx < 0) return res.status(400).json({ code: 'source_card_id_effect_idx_required',  message: 'sourceCardId and effectIdx required' });
-  const pi = pp.prompts.findIndex(p => p.sourceCardId === sourceCardId && p.effectIdx === effectIdx);
-  if (pi === -1) return res.status(404).json({ code: 'prompt_not_found_for_card_effect',  message: 'Prompt not found for card/effect' });
-  const prompt = pp.prompts[pi];
-  // удаляем промпт
-  pp.prompts.splice(pi, 1);
+  if (!sourceCardId || effectIdx < 0) return res.status(400).json({ code: 'source_card_id_effect_idx_required', message: 'sourceCardId and effectIdx required' });
+  const initialPromptIndex = initialPending.prompts.findIndex(prompt => prompt.sourceCardId === sourceCardId && prompt.effectIdx === effectIdx);
+  if (initialPromptIndex === -1) return res.status(404).json({ code: 'prompt_not_found_for_card_effect', message: 'Prompt not found for card/effect' });
+  const initialEffect = (state.cards[sourceCardId] as any)?.effects?.[effectIdx];
+  if (!initialEffect || initialEffect.trigger !== 'on_turn_start') return res.status(400).json({ code: 'effect_not_on_turn_start', message: 'Effect is not on_turn_start' });
+
   const targets: string[] = Array.isArray(req.body?.targets) ? req.body.targets.map(String) : [];
   const targetPlayerId: string | undefined = req.body?.targetPlayerId ? String(req.body.targetPlayerId) : undefined;
-  const player = state.players.find(p => p.id === currentPid)!;
-  const card = state.cards[sourceCardId] as any;
-  const eff = (card?.effects || [])[effectIdx] as any;
-  if (!eff || eff.trigger !== 'on_turn_start') return res.status(400).json({ code: 'effect_not_on_turn_start',  message: 'Effect is not on_turn_start' });
-  const uncounterable = !!eff.uncounterable;
-  if (uncounterable) {
-    // Если эффект содержит steal (allow_intercept), открываем окно реакции для Intercept,
-    // но с флагом uncounterable, чтобы запретить Neigh/Counter Neigh.
-    const hasSteal = Array.isArray(eff.actions) && eff.actions.some((a: any) => a && a.kind === 'steal');
-    if (hasSteal) {
-      entry.pending = {
-        kind: 'turn_start_effect',
-        actorId: player.id,
-        sourceCardId,
-        effectIdx,
-        uncounterable: true,
-        allow_intercept: true,
-        preTargets: targets.length ? targets : undefined,
-        preTargetPlayerId: targetPlayerId || undefined,
-        expiresAt: Date.now() + 5000,
-      } as any;
-      try {
-        const io: any = (req.app as any).get('io');
-        io?.to?.(`game:${req.params.id}`)?.emit?.('pending_update', entry.pending);
-      } catch {}
-      schedulePendingResolution(req.params.id, 5000);
-      return res.json({ state, pending: entry.pending });
-    } else {
-      const { ctx } = ctxFor(req.params.id)!;
+  try {
+    const result = await runGameTransaction(gameId, async (working, transaction) => {
+      const workingState = working.state;
+      if (workingState.turn.phase !== 'begin_turn') throw { http: 400, code: 'not_in_begin_turn', message: 'Not in begin_turn' };
+      const pending = working.pending as PendingPrompt | null;
+      if (!pending || pending.kind !== 'prompt') throw { http: 400, code: 'no_pending_prompt', message: 'No pending prompt' };
+      const actorId = workingState.turn.currentPlayerId;
+      if (pending.actorId !== actorId) throw { http: 403, code: 'not_your_prompt', message: 'Not your prompt' };
+      const promptIndex = pending.prompts.findIndex(prompt => prompt.sourceCardId === sourceCardId && prompt.effectIdx === effectIdx);
+      if (promptIndex === -1) throw { http: 404, code: 'prompt_not_found_for_card_effect', message: 'Prompt not found for card/effect' };
+      const actor = workingState.players.find(player => player.id === actorId);
+      const effect = (workingState.cards[sourceCardId] as any)?.effects?.[effectIdx] as any;
+      if (!actor) throw { http: 400, code: 'bad_request', message: 'Current player not found' };
+      if (!effect || effect.trigger !== 'on_turn_start') throw { http: 400, code: 'effect_not_on_turn_start', message: 'Effect is not on_turn_start' };
+
+      // Удаляем prompt только из рабочей копии после проверки trigger.
+      pending.prompts.splice(promptIndex, 1);
+      const uncounterable = !!effect.uncounterable;
+      const hasSteal = uncounterable && Array.isArray(effect.actions) && effect.actions.some((action: any) => action?.kind === 'steal');
+      if (!uncounterable || hasSteal) {
+        working.pending = {
+          kind: 'turn_start_effect',
+          actorId: actor.id,
+          sourceCardId,
+          effectIdx,
+          uncounterable,
+          ...(hasSteal ? { allow_intercept: true } : {}),
+          ...(targets.length ? { preTargets: targets } : {}),
+          ...(targetPlayerId ? { preTargetPlayerId: targetPlayerId } : {}),
+          expiresAt: Date.now() + 5000,
+        } as any;
+        transaction.stageTimerSchedule(() => schedulePendingResolution(gameId, 5000));
+        transaction.stagePublish(committed => {
+          try {
+            const io: any = (req.app as any).get('io');
+            io?.to?.(`game:${gameId}`)?.emit?.('pending_update', committed.pending);
+          } catch {}
+        });
+        return { state: workingState, pending: working.pending };
+      }
+
+      const { ctx } = ctxFor(gameId, transaction)!;
       if (targets.length) {
         (ctx as any).selectedTargets = (ctx as any).selectedTargets || {};
         (ctx as any).selectedTargets[sourceCardId] = targets;
@@ -464,59 +539,51 @@ router.post('/:id/turnStart/activate', async (req, res) => {
         (ctx as any).selectedPlayers = (ctx as any).selectedPlayers || {};
         (ctx as any).selectedPlayers[sourceCardId] = targetPlayerId;
       }
-      // Немедленное разрешение uncounterable-эффекта
-      await resolveEffect(ctx, player, sourceCardId, eff);
-      entry.logs.push({ t: Date.now(), type: 'turn_start_effect', playerId: player.id, details: { sourceCardId, effectIdx, auto: true } });
-      // Сохранить pending, если ещё есть другие промпты
-      if (!pp.prompts.length) {
-        entry.pending = null as any;
-      }
-      try {
-        const io: any = (req.app as any).get('io');
-        io?.to?.(`game:${req.params.id}`)?.emit?.('state_update', state);
-        io?.to?.(`game:${req.params.id}`)?.emit?.('pending_update', entry.pending);
-      } catch {}
-      return res.json({ state, pending: entry.pending });
+      await resolveEffect(ctx, actor, sourceCardId, effect);
+      working.logs.push({ t: Date.now(), type: 'turn_start_effect', playerId: actor.id, details: { sourceCardId, effectIdx, auto: true } });
+      if (!pending.prompts.length) working.pending = null;
+      transaction.stagePublish(committed => {
+        try {
+          const io: any = (req.app as any).get('io');
+          io?.to?.(`game:${gameId}`)?.emit?.('state_update', committed.state);
+          io?.to?.(`game:${gameId}`)?.emit?.('pending_update', committed.pending);
+          io?.to?.(`game:${gameId}`)?.emit?.('logs_update', committed.logs.slice(-100));
+        } catch {}
+      });
+      return { state: workingState, pending: working.pending };
+    });
+    return res.json(result);
+  } catch (error: any) {
+    const status = Number(error?.http ?? error?.status) || 500;
+    if (status >= 500) {
+      console.error(error);
+      return res.status(500).json({ message: 'Internal server error' });
     }
+    return res.status(status).json({ code: error?.code, message: error?.message || 'Request rejected' });
   }
-  // Создаём окно реакции
-  entry.pending = {
-    kind: 'turn_start_effect',
-    actorId: player.id,
-    sourceCardId,
-    effectIdx,
-    uncounterable: false,
-    preTargets: targets.length ? targets : undefined,
-    preTargetPlayerId: targetPlayerId || undefined,
-    expiresAt: Date.now() + 5000,
-  } as any;
-  try {
-    const io: any = (req.app as any).get('io');
-    io?.to?.(`game:${req.params.id}`)?.emit?.('pending_update', entry.pending);
-  } catch {}
-  schedulePendingResolution(req.params.id, 5000);
-  return res.json({ state, pending: entry.pending });
 });
 
 // POST /api/game/:id/turnStart/choose { choice: 'use'|'skip', promptIndex?: number, targets?: string[], targetPlayerId?: string }
 router.post('/:id/turnStart/choose', async (req, res) => {
-  const entry = games.get(req.params.id);
-  if (!entry) return res.status(404).json({ code: 'game_not_found',  message: 'Game not found' });
-  const { state } = entry;
-  // Only current player during begin_turn may resolve prompts
-  if (state.turn.phase !== 'begin_turn') return res.status(400).json({ code: 'not_in_begin_turn',  message: 'Not in begin_turn' });
-  if (!entry.pending || (entry.pending as any).kind !== 'prompt') return res.status(400).json({ code: 'no_pending_prompt',  message: 'No pending prompt' });
-  const pp = entry.pending as PendingPrompt;
-  const currentPid = state.turn.currentPlayerId;
-  if (pp.actorId !== currentPid) return res.status(403).json({ code: 'not_your_prompt',  message: 'Not your prompt' });
+  const gameId = String(req.params.id);
+  if (!games.has(gameId)) return res.status(404).json({ code: 'game_not_found', message: 'Game not found' });
   const choice = String(req.body?.choice || 'skip') as 'use'|'skip';
   const idx = Number.isInteger(req.body?.promptIndex) ? Number(req.body.promptIndex) : 0;
-  if (!pp.prompts.length) return res.status(400).json({ code: 'no_prompts_to_resolve',  message: 'No prompts to resolve' });
-  if (idx < 0 || idx >= pp.prompts.length) return res.status(400).json({ code: 'invalid_prompt_index',  message: 'Invalid prompt index' });
-  const prompt = pp.prompts[idx];
+  try {
+    const result = await runGameTransaction(gameId, async (working, transaction) => {
+      const entry = working;
+      const { state } = working;
+      if (state.turn.phase !== 'begin_turn') throw { http: 400, code: 'not_in_begin_turn', message: 'Not in begin_turn' };
+      if (!working.pending || (working.pending as any).kind !== 'prompt') throw { http: 400, code: 'no_pending_prompt', message: 'No pending prompt' };
+      const pp = working.pending as PendingPrompt;
+      const currentPid = state.turn.currentPlayerId;
+      if (pp.actorId !== currentPid) throw { http: 403, code: 'not_your_prompt', message: 'Not your prompt' };
+      if (!pp.prompts.length) throw { http: 400, code: 'no_prompts_to_resolve', message: 'No prompts to resolve' };
+      if (idx < 0 || idx >= pp.prompts.length) throw { http: 400, code: 'invalid_prompt_index', message: 'Invalid prompt index' };
+      const prompt = pp.prompts[idx];
   // Execute effect if chosen
   if (choice === 'use') {
-    const { ctx, current } = ctxFor(req.params.id)!;
+    const { ctx, current } = ctxFor(gameId, transaction)!;
     // Проброс явного выбора целей/получателя
     const targets: string[] = Array.isArray(req.body?.targets) ? req.body.targets.map(String) : [];
     const targetPlayerId: string | undefined = req.body?.targetPlayerId ? String(req.body.targetPlayerId) : undefined;
@@ -554,10 +621,12 @@ router.post('/:id/turnStart/choose', async (req, res) => {
               if (cardMatchesGroup(c as any, group)) candidates++;
             }
             if (candidates < qty) {
-              return res.status(422).json({ code: 'not_enough_cards_to_discard',  message: `Not enough cards to discard (${candidates}/${qty})` });
+              throw { http: 422, code: 'not_enough_cards_to_discard', message: `Not enough cards to discard (${candidates}/${qty})` };
             }
           }
-        } catch {}
+        } catch (error: any) {
+          if (error?.http) throw error;
+        }
         if (!uncounterable && isUnicornType) {
           // auto-cancel by opponent Hypnorog if available
           // Правило Гипнорога: гасит тот соперник, у кого в стойле карта с blocks_unicorn_effects,
@@ -571,14 +640,14 @@ router.post('/:id/turnStart/choose', async (req, res) => {
               const dcard = opponent.hand.shift() as string;
               opponent.discard.push(dcard);
               entry.logs.push({ t: Date.now(), type: 'react', playerId: opponent.id, details: { kind: 'hypnorog:auto_cancel', source: prompt.sourceCardId, discardCardId: dcard } });
-              // Effect canceled; do not execute
-              // No pending window is created per current tests
-              try {
-                const io: any = (req.app as any).get('io');
-                io?.to?.(`game:${req.params.id}`)?.emit?.('state_update', state);
-                io?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', entry.logs.slice(-100));
-              } catch {}
-              return res.json({ state, pending: entry.pending });
+              transaction.stagePublish(committed => {
+                try {
+                  const io: any = (req.app as any).get('io');
+                  io?.to?.(`game:${gameId}`)?.emit?.('state_update', committed.state);
+                  io?.to?.(`game:${gameId}`)?.emit?.('logs_update', committed.logs.slice(-100));
+                } catch {}
+              });
+              return { state: working.state, pending: working.pending };
             }
           }
         }
@@ -593,64 +662,26 @@ router.post('/:id/turnStart/choose', async (req, res) => {
   if (pp.prompts.length === 0) {
     entry.pending = null;
   }
-  try {
-    const io: any = (req.app as any).get('io');
-    io?.to?.(`game:${req.params.id}`)?.emit?.('state_update', state);
-    io?.to?.(`game:${req.params.id}`)?.emit?.('pending_update', entry.pending);
-  } catch {}
-  return res.json({ state, pending: entry.pending });
+  transaction.stagePublish(committed => {
+    try {
+      const io: any = (req.app as any).get('io');
+      io?.to?.(`game:${gameId}`)?.emit?.('state_update', committed.state);
+      io?.to?.(`game:${gameId}`)?.emit?.('pending_update', committed.pending);
+    } catch {}
+  });
+  return { state: working.state, pending: working.pending };
+});
+return res.json(result);
+} catch (error: any) {
+  const status = Number(error?.http ?? error?.status) || 500;
+  if (status >= 500) return res.status(500).json({ message: 'Internal server error' });
+  const payload: any = { message: error?.message || 'Request rejected' };
+  if (error?.code) payload.code = String(error.code).toLowerCase();
+  if (error?.extra) Object.assign(payload, error.extra);
+  return res.status(status).json(payload);
+}
 });
 
-// --- Test-only helpers (available only under NODE_ENV === 'test') ---
-if (process.env.NODE_ENV === 'test') {
-  // POST /api/game/test/create { id?: string, state?: Partial<GameState> }
-  router.post('/test/create', (req, res) => {
-    const id = String(req.body?.id || makeId());
-    const baseState: GameState = {
-      players: [],
-      turn: { currentPlayerId: '', phase: 'action', has_drawn: false },
-      cards: {},
-      deck: [],
-      discard: [],
-    } as any;
-    const payload = (req.body?.state || {}) as Partial<GameState>;
-    const merged: GameState = {
-      ...baseState,
-      ...payload,
-      turn: { ...baseState.turn, ...(payload.turn || {}) },
-    } as any;
-    if (!merged.discard) (merged as any).discard = [];
-    if (!merged.deck) (merged as any).deck = [];
-    const entry = { state: merged, bus: new EventBus(), logs: [], pending: null as any };
-    games.set(id, entry);
-    return res.json({ id, state: merged });
-  });
-
-  // GET /api/game/test/state/:id -> { state, pending, logs }
-  router.get('/test/state/:id', (req, res) => {
-    const entry = games.get(req.params.id);
-    if (!entry) return res.status(404).json({ code: 'game_not_found',  message: 'Game not found' });
-    return res.json({ state: entry.state, pending: entry.pending, logs: entry.logs });
-  });
-
-  // POST /api/game/test/set/:id { state: Partial<GameState> }
-  router.post('/test/set/:id', (req, res) => {
-    const entry = games.get(req.params.id);
-    if (!entry) return res.status(404).json({ code: 'game_not_found',  message: 'Game not found' });
-    const payload = (req.body?.state || {}) as Partial<GameState> & { pending?: any };
-    entry.state = { ...entry.state, ...payload, turn: { ...entry.state.turn, ...(payload.turn || {}) } } as any;
-    if (Object.prototype.hasOwnProperty.call(payload, 'pending')) {
-      (entry as any).pending = (payload as any).pending || null;
-      // если передан expiresAt — обновим таймер
-      const exp = Number((entry as any).pending?.expiresAt || 0);
-      if (exp > 0) {
-        const remaining = Math.max(0, exp - Date.now());
-        schedulePendingResolution(req.params.id, Math.max(500, remaining));
-      }
-    }
-    return res.json({ state: entry.state });
-  });
-}
 
 // POST /api/game/:id/react/redirect { byPlayerId?: string, instantCardId?: string, toTargetId: string }
 router.post('/:id/react/redirect', async (req, res) => {
@@ -666,256 +697,9 @@ router.post('/:id/react/intercept_steal', async (req, res) => {
   return res.status(outcome.http).json(outcome.body);
 });
 
-// POST /api/game/:id/playWithTargets { cardId: string, targets: string[] }
-// Same as /play, but accepts explicit target IDs for effects that require selection (e.g., destroy)
-router.post('/:id/playWithTargets', async (req: Request, res: Response) => {
-  const entry = games.get(req.params.id);
-  if (!entry) return res.status(404).json({ code: 'game_not_found',  message: 'Game not found' });
-  const { state } = entry;
-  const player = state.players.find((p) => p.id === state.turn.currentPlayerId)!;
-  const cardId = String(req.body?.cardId || '');
-  const targets = Array.isArray(req.body?.targets) ? (req.body.targets as string[]) : [];
-  const targetPlayerId = req.body?.targetPlayerId ? String(req.body.targetPlayerId) : '';
-  if (state.turn.phase !== 'action') return res.status(400).json({ code: 'not_in_action_phase',  message: 'Not in action phase' });
-  if (player.action_points <= 0) return res.status(400).json({ code: 'no_action_points',  message: 'No action points' });
-  {
-    const skipped = Array.isArray((state.turn as any).skippedPhases) ? ((state.turn as any).skippedPhases as string[]) : [];
-    if (skipped.includes('play')) return res.status(400).json({ code: 'play_skipped_this_turn',  message: 'Вы не можете разыгрывать карты в этом ходу' });
-  }
-  const idx = player.hand.indexOf(cardId);
-  if (idx === -1) return res.status(400).json({ code: 'card_not_in_hand',  message: 'Card not in hand' });
-  // Do not remove from hand until all validations/costs pass
-  const card = state.cards[cardId];
-  const base = ctxFor(req.params.id)!;
-  // Basic validation for targets against the first destroy action (if any)
-  const effects = ((card as any)?.effects as any[]) || [];
-  const eff = effects.find((ef) => (ef.trigger === 'on_play' || ef.trigger === 'immediate') && Array.isArray(ef.actions) && ef.actions.some((a: any) => a.kind === 'destroy'));
-  if (eff) {
-    const action = eff.actions.find((a: any) => a.kind === 'destroy') as any;
-    const sel = action?.targets || {};
-    const qty = Number(sel?.quantity?.value ?? 1);
-    const scope = String(sel?.scope || 'opponent');
-    const zone = String(sel?.zone || 'stable');
-    const group = sel?.filters?.card_group as string | undefined;
-    // Too many targets provided
-    if (Array.isArray(targets) && targets.length > qty) {
-      return res.status(400).json({ code: 'too_many_targets_provided',  message: `Too many targets provided (${targets.length}/${qty})` });
-    }
-    // Duplicate targets provided
-    if (Array.isArray(targets) && new Set(targets).size !== targets.length) {
-      return res.status(400).json({ code: 'duplicate_targets_provided',  message: 'Duplicate targets provided' });
-    }
-    if (!Array.isArray(targets) || targets.length < qty) {
-      const willOpenPending = hasDangerousEffect(card) || hasUnicornOnPlayEffect(card);
-      // Build owners list per scope to compute available target options
-      let ownersOpt = [] as typeof state.players;
-      switch (scope) {
-        case 'self': ownersOpt = [player]; break;
-        case 'opponent': ownersOpt = state.players.filter(p => p.id !== player.id); break;
-        case 'any_player':
-        case 'all_players': ownersOpt = state.players.slice(); break;
-        default: ownersOpt = [player]; break;
-      }
-      const zoneGetterOpt = (p: any): string[] => zone === 'stable' ? p.stable : zone === 'hand' ? p.hand : zone === 'discard' ? p.discard : zone === 'nursery' ? p.nursery : zone === 'field' ? p.field : zone === 'deck' ? (state.deck || []) : [];
-      const validTargets: string[] = [];
-      for (const own of ownersOpt) {
-        const arr = zoneGetterOpt(own);
-        for (const tid of arr) {
-          const c = state.cards[tid] as any;
-          if (matchesCardGroup(c, group)) validTargets.push(tid);
-        }
-      }
-      if (!willOpenPending || qty > 1) {
-        return res.status(409).json({
-          code: 'not_enough_targets_provided',
-          message: `Not enough targets provided (${targets?.length ?? 0}/${qty})`,
-          needTargets: true,
-          kind: 'targets',
-          options: { targets: validTargets },
-        });
-      }
-    }
-    // Build owners list per scope
-    let owners = [] as typeof state.players;
-    switch (scope) {
-      case 'self': owners = [player]; break;
-      case 'opponent': owners = state.players.filter(p => p.id !== player.id); break;
-      case 'any_player':
-      case 'all_players': owners = state.players.slice(); break;
-      default: owners = [player]; break;
-    }
-    const zoneGetter = (p: any): string[] => zone === 'stable' ? p.stable : zone === 'hand' ? p.hand : zone === 'discard' ? p.discard : zone === 'nursery' ? p.nursery : zone === 'field' ? p.field : zone === 'deck' ? (state.deck || []) : [];
-    // Validate each target
-    for (const tid of targets.slice(0, qty)) {
-      let ok = false;
-      for (const own of owners) {
-        const arr = zoneGetter(own);
-        if (arr.includes(tid)) {
-          const c = state.cards[tid] as any;
-          if (matchesCardGroup(c, group)) { ok = true; break; }
-        }
-      }
-      if (!ok) return res.status(400).json({ code: 'invalid_target',  message: `Invalid target: ${tid}` });
-    }
-  }
-  // BUG-SWAP-04: тот же guard, что в сервисе — карта требует выбора СОПЕРНИКА по данным
-  // каталога (destination_player:chosen). Стоит ДО изъятия карты из руки: отказ не мутирует.
-  {
-    const swapReqR = swapChoiceRequirement(state, player, card);
-    if (swapReqR) {
-      if (swapReqR.candidates.length === 0) {
-        // BUG-SWAP-05: терминальный отказ, без окна выбора (см. gameService.swapChoiceRequirement)
-        return res.status(409).json({ code: 'no_opponent_can_swap_cards',  message: 'No opponent can swap cards', noSwapCandidates: true });
-      }
-      if (!targetPlayerId) {
-        if (swapReqR.required) {
-          return res.status(409).json({ code: 'opponent_target_required',  message: 'Opponent target required', needTargets: true, kind: 'players', options: { players: swapReqR.candidates } });
-        }
-      } else if (!swapReqR.candidates.includes(String(targetPlayerId))) {
-        return res.status(400).json({ code: 'invalid_target_player',  message: 'Invalid target player', invalid: targetPlayerId, kind: 'players', options: { players: swapReqR.candidates } });
-      }
-    }
-  }
-  // If dangerous effect OR unicorn with on_play/immediate effects, open reaction window and store preselected choices
-  if (hasDangerousEffect(card) || hasUnicornOnPlayEffect(card)) {
-    if (entry.pending) return res.status(400).json({ code: 'another_action_pending',  message: 'Another action pending' });
-    // Determine uncounterable based on the dangerous effect metadata
-    const effectsAll = ((card as any)?.effects as any[]) || [];
-    const firstOnPlay = effectsAll.find((ef: any) => (ef.trigger === 'on_play' || ef.trigger === 'immediate') && Array.isArray(ef.actions));
-    const uncounterable = !!(firstOnPlay && (firstOnPlay as any).uncounterable);
-    entry.pending = { kind: 'play', actorId: player.id, cardId, prefill: { targets, playerId: targetPlayerId || undefined }, cancelLevel: 0, expiresAt: Date.now() + 5000, uncounterable } as any;
-    // Stash preselected choices for later execution
-    (entry.pending as any).preTargets = targets;
-    // BUG-SWAP-04: preTargetPlayerId на пути kind:'play' не читает никто — строкой выше
-    // prefill.playerId уже несёт выбор, а performPlayNow берёт именно prefill. Поле-призрак снесено.
-    schedulePendingResolution(req.params.id, 5000);
-    entry.logs.push({ t: Date.now(), type: 'play', playerId: player.id, details: { pending: 'play', cardId, via: 'playWithTargets:autoWindow', targets, targetPlayerId } });
-    try {
-      const io: any = (req.app as any).get('io');
-      io?.to?.(`game:${req.params.id}`)?.emit?.('pending_update', entry.pending);
-      io?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', entry.logs.slice(-100));
-    } catch {}
-    return res.json({ pending: entry.pending, state });
-  }
-
-  const ctx = { ...base.ctx, selectedTargets: { [cardId]: targets }, selectedPlayers: targetPlayerId ? { [cardId]: targetPlayerId } : undefined } as ResolveContext;
-
-  // If the card is an upgrade/downgrade: for downgrade require choosing opponent; for upgrade default to self if not provided
-  const ctypePre = (card as any)?.type as string;
-  if (ctypePre === 'downgrade') {
-    const owners = state.players.filter(p => p.id !== player.id);
-    if (!targetPlayerId) {
-      return res.status(409).json({ code: 'player_target_required',  message: 'Player target required', needTargets: true, kind: 'players', options: { players: owners.map(p => p.id) } });
-    }
-  }
-
-  // Before resolving costs, check if costs require explicit targets selection (discard/sacrifice)
-  const costs = (card as any)?.play_requirements?.costs as any[] | undefined;
-  if (costs && costs.length) {
-    // gather candidates
-    const need = costs.find((a: any) => ['discard','sacrifice'].includes(String(a.kind)));
-    if (need) {
-      const sel: any = need.targets || {};
-      const qty = Number(sel?.quantity?.value ?? 1);
-      const zone = String(sel?.zone || (need.kind === 'discard' ? 'hand' : 'stable'));
-      const group = sel?.filters?.card_group as string | undefined;
-      const srcArr = zone === 'hand' ? player.hand : zone === 'stable' ? player.stable : [];
-      const candidates: string[] = [];
-      for (const id of srcArr) {
-        const c = state.cards[id] as any;
-        if (matchesCardGroup(c, group)) candidates.push(id);
-      }
-      // DEF-04: нехватка кандидатов для оплаты cost — отказываем ДО resolveActions,
-      // иначе executor опустошает руку, и карта сгорает при провале оплаты
-      if (candidates.length < qty) {
-        return res.status(400).json({ code: 'cannot_pay_costs',  message: 'Cannot pay costs' });
-      }
-      // if client hasn't preselected, ask to pick
-      const chosen = (ctx as any).selectedTargets?.[cardId] || [];
-      if (!Array.isArray(chosen) || chosen.length < qty) {
-        return res.status(409).json({ code: 'targets_required',  message: 'Targets required', needTargets: true, kind: String(need.kind), options: { targets: candidates } });
-      }
-    }
-  }
-  // Resolve costs (ensure currentSourceId is set so executors can read selectedTargets for costs)
-  if (costs && costs.length) {
-    (ctx as any).currentSourceId = cardId;
-    const ok = await resolveActions(ctx, player, costs as any);
-    (ctx as any).currentSourceId = undefined;
-    if (!ok) {
-      return res.status(400).json({ code: 'cannot_pay_costs',  message: 'Cannot pay costs' });
-    }
-  }
-
-  // Only now remove from hand
-  player.hand.splice(idx, 1);
-  // Place depending on card type
-  const ctype = (card as any)?.type as string;
-  if (ctype === 'magic' || ctype === 'instant') {
-    // Temporarily place nowhere; resolve effects then send to discard
-  } else if (ctype === 'upgrade' || ctype === 'downgrade') {
-    // Allow attaching to selected player's stable if provided
-    let owner: PlayerState = player;
-    const pid = targetPlayerId || ((ctx as any).selectedPlayers?.[cardId] as string | undefined);
-    if (pid) {
-      const o = state.players.find(p => p.id === pid);
-      if (o) owner = o;
-    }
-    owner.stable.push(cardId);
-  } else {
-    player.stable.push(cardId);
-  }
-
-  // Resolve on_play/immediate with provided targets
-  // Respect Hypnorog cancel if it was used in the reaction window for this pending play
-  const pLocalPwT = entry.pending as any;
-  const hypnoCanceledPwT = !!(pLocalPwT && pLocalPwT.kind === 'play' && pLocalPwT.cardId === cardId && pLocalPwT.hypnorog && pLocalPwT.hypnorog.cancel);
-  if (!hypnoCanceledPwT) {
-    const effects2 = (card?.effects as any as Effect[]) || [];
-    for (const ef of effects2) {
-      if ((ef as any).trigger === 'on_play' || (ef as any).trigger === 'immediate') {
-        await resolveEffect(ctx, player, cardId, ef);
-      }
-    }
-  }
-
-  // After resolving, handle magic/instant placement to discard
-  if (ctype === 'magic' || ctype === 'instant') {
-    if (!state.discard) (state as any).discard = [];
-    state.discard!.push(cardId);
-  }
-
-  // V7-4: этот маршрут разрешает безопасные playWithTargets напрямую, не проходя через
-  // playCard/performPlayNow. После фактического розыгрыша диспатчим те же события по типу карты;
-  // эффекты и перемещение карты повторно не выполняются. Опасные карты уже вышли выше в pending.
-  if (!hypnoCanceledPwT) {
-    const events: Trigger[] = ['on_opponent_play'];
-    if (isUnicornCard(card.type)) events.push('on_opponent_plays_unicorn');
-    if (ctype === 'upgrade' || ctype === 'downgrade') events.push('on_opponent_plays_upgrade_downgrade');
-    if (ctype === 'magic') events.push('on_opponent_plays_spell');
-    if (ctype === 'instant' && String((card as any)?.instant_subtype || '') === 'neigh') events.push('on_opponent_plays_neigh');
-    for (const event of events) await dispatchTrigger(ctx, player.id, event, cardId);
-  }
-
-  // Spend AP and log
-  player.action_points = Math.max(0, (player.action_points || 0) - 1);
-  entry.logs.push({ t: Date.now(), type: 'play', playerId: player.id, details: { cardId, name: (state.cards as any)[cardId]?.name, via: 'playWithTargets', targets } });
-
-  const winner = checkWin(state);
-  // Победитель уже объявлен — не перезаписываем (winnerId = защёлка)
-  if (winner && !(state as any).winnerId) (state as any).winnerId = winner;
-  try {
-    const io: any = (req.app as any).get('io');
-    if (entry.pending) {
-      io?.to?.(`game:${req.params.id}`)?.emit?.('pending_update', entry.pending);
-      io?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', entry.logs.slice(-100));
-    } else {
-      io?.to?.(`game:${req.params.id}`)?.emit?.('state_update', state);
-      io?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', entry.logs.slice(-100));
-    }
-  } catch {}
-  if (entry.pending) return res.json({ pending: entry.pending, state });
-  res.json(state);
+// POST /api/game/:id/playWithTargets — временно заблокировано решением A.4.
+router.post('/:id/playWithTargets', (_req: Request, res: Response) => {
+  return res.status(400).json({ code: 'BLOCKED', message: 'playWithTargets is temporarily unavailable' });
 });
 
 // POST /api/game/:id/play { cardId: string }
@@ -924,61 +708,111 @@ router.post('/:id/play', async (req, res) => {
   // REST передаёт текущего игрока: проверка чужих ходов остаётся за сервисом
   const entry0 = games.get(String(req.params.id));
   if (!entry0) return res.status(404).json({ code: 'game_not_found',  message: 'Game not found' });
-  const playerId = entry0.state.turn.currentPlayerId;
+  const preflightPlayer = entry0.state.players.find((p) => p.id === entry0.state.turn.currentPlayerId);
+  const preflightCard = entry0.state.cards[cardId] as any;
+  const preflightEffects = Array.isArray(preflightCard?.effects) ? preflightCard.effects : [];
+  const hasSacrificeEffect = preflightEffects.some((effect: any) =>
+    (effect?.trigger === 'on_play' || effect?.trigger === 'immediate') &&
+    Array.isArray(effect.actions) && effect.actions.some((action: any) => action?.kind === 'sacrifice')
+  );
+  const canTriggerSacrificeReaction = entry0.state.players.some((player) =>
+    player.id !== preflightPlayer?.id && player.stable.some((sourceCardId) => {
+      const source = entry0.state.cards[sourceCardId] as any;
+      return Array.isArray(source?.effects) && source.effects.some((effect: any) => effect?.trigger === 'on_opponent_sacrifices');
+    })
+  );
+  const skippedPlay = Array.isArray((entry0.state.turn as any).skippedPhases) && (entry0.state.turn as any).skippedPhases.includes('play');
+  if (
+    hasSacrificeEffect && canTriggerSacrificeReaction && preflightPlayer?.hand.includes(cardId) &&
+    entry0.state.turn.phase === 'action' && preflightPlayer.action_points > 0 && !skippedPlay
+  ) {
+    return res.status(400).json({ code: 'BLOCKED', message: 'Sacrifice-trigger paths are not available in V2' });
+  }
+  const playerId = isPlaytestMvpState(entry0.state)
+    ? String(req.body?.playerId || '')
+    : entry0.state.turn.currentPlayerId;
   // Цели оплаты стоимости из тела запроса: без них ctx пересоздаётся и 409 не закрыть
   const chosenCostTargets = req.body?.chosenCostTargets;
   // Цель розыгрыша (upgrade/downgrade) и цели эффектов тоже приходят телом:
   // без них /play всегда отвечал 409 на downgrade и клал карту в стойло актора.
   const targetPlayerId = req.body?.targetPlayerId ? String(req.body.targetPlayerId) : undefined;
   const targets = Array.isArray(req.body?.targets) ? (req.body.targets as unknown[]).map((t) => String(t)) : undefined;
-  const result = await playCard(String(req.params.id), playerId, cardId, { chosenCostTargets, targetPlayerId, targets });
-  if (!result.ok) {
-    const payload: any = { message: result.message };
-    if (result.code) payload.code = result.code.toLowerCase();
-    if (result.extra) Object.assign(payload, result.extra);
-    return res.status(result.http).json(payload);
-  }
-  const state = result.state;
   try {
-    const io: any = (req.app as any).get('io');
-    if (result.pending) {
-      io?.to?.(`game:${req.params.id}`)?.emit?.('pending_update', result.pending);
-      io?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', result.logs.slice(-100));
-    } else {
-      io?.to?.(`game:${req.params.id}`)?.emit?.('state_update', state);
-      io?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', result.logs.slice(-100));
+    const result = await runGameTransaction(String(req.params.id), async (working, transaction) => {
+      const outcome = await playCard(String(req.params.id), playerId, cardId, { chosenCostTargets, targetPlayerId, targets }, transaction);
+      if (!outcome.ok) {
+        const error: any = new Error(outcome.message);
+        error.http = outcome.http;
+        error.code = outcome.code;
+        error.extra = outcome.extra;
+        throw error;
+      }
+      transaction.stagePublish(committed => {
+        try {
+          const io: any = (req.app as any).get('io');
+          if (outcome.pending) {
+            io?.to?.(`game:${req.params.id}`)?.emit?.('pending_update', committed.pending);
+            io?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', committed.logs.slice(-100));
+          } else {
+            io?.to?.(`game:${req.params.id}`)?.emit?.('state_update', committed.state);
+            io?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', committed.logs.slice(-100));
+          }
+        } catch {}
+      });
+      return { state: working.state, logs: working.logs, pending: outcome.pending };
+    });
+    if (result.pending) return res.json({ pending: result.pending, state: result.state });
+    return res.json(result.state);
+  } catch (error: any) {
+    const status = Number(error?.http ?? error?.status) || 500;
+    if (status >= 500) {
+      console.error(error);
+      return res.status(500).json({ message: 'Internal server error' });
     }
-  } catch {}
-  if (result.pending) return res.json({ pending: result.pending, state });
-  res.json(state);
+    const payload: any = { message: error?.message || 'Request rejected' };
+    if (error?.code) payload.code = String(error.code).toLowerCase();
+    if (error?.extra) Object.assign(payload, error.extra);
+    return res.status(status).json(payload);
+  }
 });
 
 // POST /api/game/:id/endTurn
 router.post('/:id/endTurn', async (req, res) => {
-  const result = await endTurn(String(req.params.id));
-  if (!result.ok) {
-    // D1: extra несёт признак оконченной партии ({ gameOver, winnerId })
-    const payload: any = { message: result.message };
-    if (result.code) payload.code = result.code.toLowerCase();
-    if (result.extra) Object.assign(payload, result.extra);
-    return res.status(result.http).json(payload);
-  }
-  const state = result.state;
-  // BUG-01: окно самосброса по лимиту руки живёт в result.pending. Раньше роут отдавал
-  // только state, и игрок с рукой больше лимита не узнавал, что от него ждут выбора.
-  const pending = result.pending ?? null;
+  const gameId = String(req.params.id);
+  if (!games.has(gameId)) return res.status(404).json({ message: 'Game not found' });
   try {
-    const io: any = (req.app as any).get('io');
-    if (pending) {
-      io?.to?.(`game:${req.params.id}`)?.emit?.('pending_update', pending);
-    } else {
-      io?.to?.(`game:${req.params.id}`)?.emit?.('state_update', state);
+    const result = await runGameTransaction(gameId, async (working, transaction) => {
+      const outcome = await endTurn(gameId, req.body?.playerId ? String(req.body.playerId) : undefined, transaction);
+      if (!outcome.ok) {
+        const error: any = new Error(outcome.message);
+        error.http = outcome.http;
+        error.code = outcome.code;
+        error.extra = outcome.extra;
+        throw error;
+      }
+      transaction.stagePublish(committed => {
+        try {
+          const io: any = (req.app as any).get('io');
+          if (outcome.pending) io?.to?.(`game:${gameId}`)?.emit?.('pending_update', committed.pending);
+          else io?.to?.(`game:${gameId}`)?.emit?.('state_update', committed.state);
+          io?.to?.(`game:${gameId}`)?.emit?.('logs_update', committed.logs.slice(-100));
+        } catch {}
+      });
+      return { state: working.state, logs: working.logs, pending: working.pending };
+    });
+    if (result.pending) return res.json({ pending: result.pending, state: result.state });
+    return res.json(result.state);
+  } catch (error: any) {
+    const status = Number(error?.http ?? error?.status) || 500;
+    if (status >= 500) {
+      console.error(error);
+      return res.status(500).json({ message: 'Internal server error' });
     }
-    io?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', result.logs.slice(-100));
-  } catch {}
-  // Та же форма тела, что у /play (L914): клиент читает окно из ответа, а не только из стора.
-  if (pending) return res.json({ pending, state });
-  res.json(state);
+    const payload: any = { message: error?.message || 'Request rejected' };
+    if (error?.code) payload.code = String(error.code).toLowerCase();
+    if (error?.extra) Object.assign(payload, error.extra);
+    return res.status(status).json(payload);
+  }
 });
 
 // GET /api/game/:id/logs
@@ -996,89 +830,140 @@ export default router;
 
 // POST /api/game/:id/passDraw
 // Action-phase substitute: draw 1 card instead of playing a card (consumes 1 action point)
-router.post('/:id/passDraw', (req, res) => {
-  const entry = games.get(req.params.id);
+router.post('/:id/passDraw', async (req, res) => {
+  const gameId = String(req.params.id);
+  const entry = games.get(gameId);
   if (!entry) return res.status(404).json({ code: 'game_not_found',  message: 'Game not found' });
-  const { state } = entry;
-  const player = state.players.find((p) => p.id === state.turn.currentPlayerId)!;
-  if (state.turn.phase !== 'action') {
+  const initialPlayer = entry.state.players.find((p) => p.id === entry.state.turn.currentPlayerId);
+  if (!initialPlayer) return res.status(400).json({ code: 'current_player_not_found', message: 'Current player not found' });
+  if (entry.state.turn.phase !== 'action') {
     return res.status(400).json({ code: 'not_in_action_phase',  message: 'Not in action phase' });
   }
-  if (player.action_points <= 0) {
+  if (initialPlayer.action_points <= 0) {
     return res.status(400).json({ code: 'no_action_points',  message: 'No action points' });
   }
-  const top = state.deck?.pop();
-  if (top) player.hand.push(top);
-  player.action_points = Math.max(0, (player.action_points || 0) - 1);
-  maybeEndOnDeckEmpty(state);
-  entry.logs.push({ t: Date.now(), type: 'draw', playerId: player.id, details: { mode: 'substitute', qty: 1 } });
   try {
-    const io: any = (req.app as any).get('io');
-    io?.to?.(`game:${req.params.id}`)?.emit?.('state_update', state);
-    io?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', entry.logs.slice(-100));
-  } catch {}
-  res.json(state);
+    const state = await runGameTransaction(gameId, async (working) => {
+      const player = working.state.players.find((p) => p.id === working.state.turn.currentPlayerId);
+      if (!player) throw { http: 400, code: 'current_player_not_found', message: 'Current player not found' };
+      if (working.state.turn.phase !== 'action') throw { http: 400, code: 'not_in_action_phase', message: 'Not in action phase' };
+      if (player.action_points <= 0) throw { http: 400, code: 'no_action_points', message: 'No action points' };
+      const top = working.state.deck?.pop();
+      if (top) player.hand.push(top);
+      player.action_points = Math.max(0, (player.action_points || 0) - 1);
+      maybeEndOnDeckEmpty(working.state);
+      working.logs.push({ t: Date.now(), type: 'draw', playerId: player.id, details: { mode: 'substitute', qty: 1 } });
+      return working.state;
+    });
+    const committed = games.get(gameId)!;
+    try {
+      const io: any = (req.app as any).get('io');
+      io?.to?.(`game:${gameId}`)?.emit?.('state_update', committed.state);
+      io?.to?.(`game:${gameId}`)?.emit?.('logs_update', committed.logs.slice(-100));
+    } catch {}
+    return res.json(state);
+  } catch (error: any) {
+    const status = Number(error?.http) || 500;
+    if (status >= 500) {
+      console.error(error);
+      return res.status(500).json({ message: 'Internal server error' });
+    }
+    return res.status(status).json({ code: error?.code, message: error?.message || 'Request rejected' });
+  }
 });
 
-router.post('/:id/discard', (req, res) => {
-  const entry = games.get(req.params.id);
+router.post('/:id/discard', async (req, res) => {
+  const gameId = String(req.params.id);
+  const entry = games.get(gameId);
   if (!entry) return res.status(404).json({ code: 'game_not_found',  message: 'Game not found' });
-  const { state } = entry;
-  const player = state.players.find((p) => p.id === state.turn.currentPlayerId)!;
+  const initialPlayer = entry.state.players.find((p) => p.id === entry.state.turn.currentPlayerId);
+  if (!initialPlayer) return res.status(400).json({ code: 'current_player_not_found', message: 'Current player not found' });
   const cardId = String(req.body?.cardId || '');
-  // Allow manual discard during action or end_turn.
-  if (!(state.turn.phase === 'action' || state.turn.phase === 'end_turn')) {
+  if (!(entry.state.turn.phase === 'action' || entry.state.turn.phase === 'end_turn')) {
     return res.status(400).json({ code: 'discard_not_in_action_or_end_turn',  message: 'Discard allowed only in action or end_turn' });
   }
-  const idx = player.hand.indexOf(cardId);
-  if (idx === -1) return res.status(400).json({ code: 'card_not_in_hand',  message: 'Card not in hand' });
-  player.hand.splice(idx, 1);
-  player.discard.push(cardId);
-  entry.logs.push({ t: Date.now(), type: 'discard', playerId: player.id, details: { cardId } });
+  if (!initialPlayer.hand.includes(cardId)) return res.status(400).json({ code: 'card_not_in_hand',  message: 'Card not in hand' });
   try {
-    const io: any = (req.app as any).get('io');
-    io?.to?.(`game:${req.params.id}`)?.emit?.('state_update', state);
-    io?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', entry.logs.slice(-100));
-  } catch {}
-  res.json(state);
+    const state = await runGameTransaction(gameId, async (working) => {
+      const player = working.state.players.find((p) => p.id === working.state.turn.currentPlayerId);
+      if (!player) throw { http: 400, code: 'current_player_not_found', message: 'Current player not found' };
+      if (!(working.state.turn.phase === 'action' || working.state.turn.phase === 'end_turn')) {
+        throw { http: 400, code: 'discard_not_in_action_or_end_turn', message: 'Discard allowed only in action or end_turn' };
+      }
+      const idx = player.hand.indexOf(cardId);
+      if (idx === -1) throw { http: 400, code: 'card_not_in_hand', message: 'Card not in hand' };
+      player.hand.splice(idx, 1);
+      player.discard.push(cardId);
+      working.logs.push({ t: Date.now(), type: 'discard', playerId: player.id, details: { cardId } });
+      return working.state;
+    });
+    const committed = games.get(gameId)!;
+    try {
+      const io: any = (req.app as any).get('io');
+      io?.to?.(`game:${gameId}`)?.emit?.('state_update', committed.state);
+      io?.to?.(`game:${gameId}`)?.emit?.('logs_update', committed.logs.slice(-100));
+    } catch {}
+    return res.json(state);
+  } catch (error: any) {
+    const status = Number(error?.http) || 500;
+    if (status >= 500) {
+      console.error(error);
+      return res.status(500).json({ message: 'Internal server error' });
+    }
+    return res.status(status).json({ code: error?.code, message: error?.message || 'Request rejected' });
+  }
 });
 
 // --- Simple reaction window (Neigh) ---
 
 // POST /api/game/:id/playWithWindow { cardId }
-router.post('/:id/playWithWindow', (req, res) => {
-  const entry = games.get(req.params.id);
-  if (!entry) return res.status(404).json({ code: 'game_not_found',  message: 'Game not found' });
-  const { state } = entry;
-  const actor = state.players.find((p) => p.id === state.turn.currentPlayerId)!;
-  const cardId = String(req.body?.cardId || '');
-  if (state.turn.phase !== 'action') return res.status(400).json({ code: 'not_in_action_phase',  message: 'Not in action phase' });
-  if (actor.action_points <= 0) return res.status(400).json({ code: 'no_action_points',  message: 'No action points' });
-  {
-    const skipped = Array.isArray((state.turn as any).skippedPhases) ? ((state.turn as any).skippedPhases as string[]) : [];
-    if (skipped.includes('play')) return res.status(400).json({ code: 'play_skipped_this_turn',  message: 'Вы не можете разыгрывать карты в этом ходу' });
-  }
-  if (!cardId) return res.status(400).json({ code: 'card_id_required',  message: 'cardId required' });
-  if (entry.pending) return res.status(400).json({ code: 'another_action_pending',  message: 'Another action pending' });
-  const idx = actor.hand.indexOf(cardId);
-  if (idx === -1) return res.status(400).json({ code: 'card_not_in_hand',  message: 'Card not in hand' });
-  // Detect whether the dangerous on_play effect (if any) is uncounterable
-  const cdef = state.cards[cardId] as any;
-  const ceffects = (cdef?.effects as any[]) || [];
-  const dangerousEff = ceffects.find((ef) => (ef.trigger === 'on_play' || ef.trigger === 'immediate') && Array.isArray(ef.actions) && ef.actions.some((a: any) => ['destroy','steal','sacrifice'].includes(String(a.kind))));
-  // Неотменяемость определяется свойствами карты или её эффекта, а не названием.
-  const uncounterable = !!(dangerousEff && (dangerousEff as any).uncounterable)
-    || (cdef as any).cannot_be_neighed === true
-    || (cdef as any).static_properties?.cannot_be_neighed === true;
-  entry.pending = { kind: 'play', actorId: actor.id, cardId, cancelLevel: 0, expiresAt: Date.now() + 5000, uncounterable } as any;
-  entry.logs.push({ t: Date.now(), type: 'play', playerId: actor.id, details: { pending: 'play', cardId } });
+router.post('/:id/playWithWindow', async (req, res) => {
+  const gameId = String(req.params.id);
+  if (!games.has(gameId)) return res.status(404).json({ code: 'game_not_found',  message: 'Game not found' });
   try {
-    const io: any = (req.app as any).get('io');
-    io?.to?.(`game:${req.params.id}`)?.emit?.('pending_update', entry.pending);
-    io?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', entry.logs.slice(-100));
-  } catch {}
-  schedulePendingResolution(req.params.id, 10000);
-  res.json({ pending: entry.pending, state });
+    const result = await runGameTransaction(gameId, async (entry, transaction) => {
+      const { state } = entry;
+      const actor = state.players.find((p) => p.id === state.turn.currentPlayerId)!;
+      const cardId = String(req.body?.cardId || '');
+      if (state.turn.phase !== 'action') throw { http: 400, code: 'not_in_action_phase', message: 'Not in action phase' };
+      if (actor.action_points <= 0) throw { http: 400, code: 'no_action_points', message: 'No action points' };
+      {
+        const skipped = Array.isArray((state.turn as any).skippedPhases) ? ((state.turn as any).skippedPhases as string[]) : [];
+        if (skipped.includes('play')) throw { http: 400, code: 'play_skipped_this_turn', message: 'Вы не можете разыгрывать карты в этом ходу' };
+      }
+      if (!cardId) throw { http: 400, code: 'card_id_required', message: 'cardId required' };
+      if (entry.pending) throw { http: 400, code: 'another_action_pending', message: 'Another action pending' };
+      const idx = actor.hand.indexOf(cardId);
+      if (idx === -1) throw { http: 400, code: 'card_not_in_hand', message: 'Card not in hand' };
+      // Detect whether the dangerous on_play effect (if any) is uncounterable
+      const cdef = state.cards[cardId] as any;
+      const ceffects = (cdef?.effects as any[]) || [];
+      const dangerousEff = ceffects.find((ef) => (ef.trigger === 'on_play' || ef.trigger === 'immediate') && Array.isArray(ef.actions) && ef.actions.some((a: any) => ['destroy','steal','sacrifice'].includes(String(a.kind))));
+      // Неотменяемость определяется свойствами карты или её эффекта, а не названием.
+      const uncounterable = !!(dangerousEff && (dangerousEff as any).uncounterable)
+        || (cdef as any).cannot_be_neighed === true
+        || (cdef as any).static_properties?.cannot_be_neighed === true;
+      entry.pending = { kind: 'play', actorId: actor.id, cardId, cancelLevel: 0, expiresAt: Date.now() + 5000, uncounterable } as any;
+      entry.logs.push({ t: Date.now(), type: 'play', playerId: actor.id, details: { pending: 'play', cardId } });
+      schedulePendingResolution(gameId, 10000, transaction);
+      transaction.stagePublish(committed => {
+        try {
+          const io: any = (req.app as any).get('io');
+          io?.to?.(`game:${gameId}`)?.emit?.('pending_update', committed.pending);
+          io?.to?.(`game:${gameId}`)?.emit?.('logs_update', committed.logs.slice(-100));
+        } catch {}
+      });
+      return { pending: entry.pending, state };
+    });
+    return res.json(result);
+  } catch (error: any) {
+    const status = Number(error?.http) || 500;
+    if (status >= 500) {
+      console.error(error);
+      return res.status(500).json({ message: 'Internal server error' });
+    }
+    return res.status(status).json({ code: error?.code, message: error?.message || 'Request rejected' });
+  }
 });
 
 

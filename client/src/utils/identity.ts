@@ -1,4 +1,4 @@
-/**
+/*
  * Локальная идентификация игрока.
  * Сервер знает только playerId, никнеймы живут на клиенте, поэтому храним их рядом.
  */
@@ -18,6 +18,11 @@ export function getPlayerId(): string {
   const id = randomId();
   localStorage.setItem(UID_KEY, id);
   return id;
+}
+
+/** Проверяет, что игрок уже сохранил непустое гостевое имя. */
+export function hasNickname(): boolean {
+  return Boolean(localStorage.getItem(NICKNAME_KEY)?.trim());
 }
 
 /** Свой никнейм. По умолчанию «Игрок». */

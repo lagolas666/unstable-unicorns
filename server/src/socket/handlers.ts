@@ -4,6 +4,7 @@
 // Своей игровой логики модуль не содержит: валидация payload + маппинг ошибок в коды.
 
 import { Server as SocketIOServer } from 'socket.io';
+import { runGameTransaction } from '../engine/gameTransaction';
 import { GameState } from '../engine/state';
 import { LogEntry, getGame } from '../gameStore';
 import {
@@ -171,22 +172,34 @@ export function registerSocketHandlers(io: SocketIOServer): void {
         if (!cardId) return reply(ack, fail('BAD_REQUEST', 'cardId is required'));
         if (!getGame(gameId)) return reply(ack, fail('GAME_NOT_FOUND', 'Game not found'));
 
-        const result = await playCard(gameId, playerId, cardId, {
-          targets: Array.isArray(payload?.targets) ? payload.targets : undefined,
-          targetPlayerId: payload?.targetPlayerId,
-        });
-        if (!result.ok) return reply(ack, fail(result.code, result.message, result.extra));
-
-        // Успех — единственный случай, когда уходит broadcast (проверка S09)
-        if (result.pending) {
-          broadcastPending(io, gameId, result.pending, result.logs);
-        } else {
-          broadcastState(io, gameId, result.state, result.logs);
+        let result: { ok: true; state: GameState; logs: LogEntry[]; pending?: any };
+        try {
+          result = await runGameTransaction(gameId, async (_workingEntry, transaction) => {
+            const outcome = await playCard(gameId, playerId, cardId, {
+              targets: Array.isArray(payload?.targets) ? payload.targets : undefined,
+              targetPlayerId: payload?.targetPlayerId,
+            }, transaction);
+            // Отказ не должен сохранять даже частичные изменения рабочей копии.
+            if (!outcome.ok) throw outcome;
+            transaction.stagePublish(committed => {
+              if (committed.pending) broadcastPending(io, gameId, committed.pending, committed.logs);
+              else broadcastState(io, gameId, outcome.state, committed.logs);
+            });
+            return outcome;
+          });
+        } catch (error: any) {
+          if (error && typeof error === 'object' && error.ok === false) {
+            return reply(ack, fail(error.code, error.message, error.extra));
+          }
+          throw error;
         }
+
+        // Возвращаем клиенту именно committed pending (включая revision coordinator).
+        const pending = result.pending ? (getGame(gameId)?.pending ?? result.pending) : undefined;
         reply(ack, {
           ok: true,
           state: result.state,
-          pending: result.pending,
+          pending,
           logs: result.logs.slice(-100),
         });
       } catch (err: any) {
@@ -205,10 +218,22 @@ export function registerSocketHandlers(io: SocketIOServer): void {
         if (!playerId) return reply(ack, fail('BAD_REQUEST', 'playerId is required'));
         if (!getGame(gameId)) return reply(ack, fail('GAME_NOT_FOUND', 'Game not found'));
 
-        const result = await drawCard(gameId, playerId, { via: 'socket' });
-        if (!result.ok) return reply(ack, fail(result.code, result.message, result.extra));
+        let result: { ok: true; state: GameState; logs: LogEntry[] };
+        try {
+          result = await runGameTransaction(gameId, async (_workingEntry, transaction) => {
+            const outcome = await drawCard(gameId, playerId, { via: 'socket' }, transaction);
+            // Transaction coordinator коммитит только успешный результат; отказ отменяет рабочую копию.
+            if (!outcome.ok) throw outcome;
+            transaction.stagePublish(committed => broadcastState(io, gameId, outcome.state, committed.logs));
+            return outcome;
+          });
+        } catch (error: any) {
+          if (error && typeof error === 'object' && error.ok === false) {
+            return reply(ack, fail(error.code, error.message, error.extra));
+          }
+          throw error;
+        }
 
-        broadcastState(io, gameId, result.state, result.logs);
         reply(ack, { ok: true, state: result.state, logs: result.logs.slice(-100) });
       } catch (err: any) {
         reply(ack, fail('BAD_REQUEST', String(err?.message || err)));
@@ -230,12 +255,27 @@ export function registerSocketHandlers(io: SocketIOServer): void {
           return reply(ack, fail('NOT_YOUR_TURN', 'Not your turn'));
         }
 
-        const result = await endTurn(gameId);
-        if (!result.ok) return reply(ack, fail(result.code, result.message, result.extra));
-
-        broadcastState(io, gameId, result.state, result.logs);
-        // BUG-01: окно самосброса (hand_limit) живёт в entry.pending — отдаём клиенту вместе с state
-        const pend = (result as any).pending ?? (getGame(gameId) as any)?.pending ?? null;
+        let result: { ok: true; state: GameState; logs: LogEntry[]; pending?: any };
+        try {
+          result = await runGameTransaction(gameId, async (workingEntry, transaction) => {
+            const outcome = await endTurn(gameId, playerId, transaction);
+            // Coordinator по умолчанию коммитит любой результат operation; отказ явно abort-ит копию.
+            if (!outcome.ok) throw outcome;
+            const pending = (outcome as any).pending ?? workingEntry.pending ?? null;
+            transaction.stagePublish(committed => {
+              if (pending) broadcastPending(io, gameId, pending, committed.logs);
+              else broadcastState(io, gameId, outcome.state, committed.logs);
+            });
+            return { ...outcome, pending };
+          });
+        } catch (error: any) {
+          if (error && typeof error === 'object' && error.ok === false) {
+            return reply(ack, fail(error.code, error.message, error.extra));
+          }
+          throw error;
+        }
+        // Ошибки уже возвращены через catch; transaction result здесь — только успешная ветка.
+        const pend = result.pending ?? null;
         reply(ack, { ok: true, state: result.state, logs: result.logs.slice(-100), pending: pend } as any);
       } catch (err: any) {
         reply(ack, fail('BAD_REQUEST', String(err?.message || err)));
@@ -294,7 +334,38 @@ export function registerSocketHandlers(io: SocketIOServer): void {
         if (!fn) {
           return reply(ack, fail('BAD_REQUEST', 'Unknown reaction kind: ' + kind));
         }
-        const outcome = await fn(gameId, body, io);
+        let outcome: RouteOutcome;
+        if (kind === 'neigh' || kind === 'super_neigh' || kind === 'redirect') {
+          try {
+            outcome = await runGameTransaction(gameId, async (_workingEntry, transaction) => {
+              const reaction = kind === 'neigh' ? reactNeigh : kind === 'super_neigh' ? reactSuperNeigh : reactRedirect;
+              const result = await reaction(gameId, body, io, transaction);
+              if (!result.ok) throw result;
+              transaction.stagePublish(committed => {
+                io.to(`game:${gameId}`).emit('state_update', committed.state);
+                io.to(`game:${gameId}`).emit('pending_update', committed.pending);
+                io.to(`game:${gameId}`).emit('logs_update', committed.logs.slice(-100));
+              });
+              return result;
+            });
+          } catch (error: any) {
+            if (error && typeof error === 'object' && error.ok === false) {
+              return reply(ack, ackFromOutcome(gameId, error as RouteOutcome));
+            }
+            throw error;
+          }
+          const committed = getGame(gameId);
+          if (outcome.ok && committed) {
+            return reply(ack, {
+              ok: true,
+              state: committed.state,
+              pending: committed.pending,
+              logs: committed.logs.slice(-100),
+            });
+          }
+          return reply(ack, ackFromOutcome(gameId, outcome));
+        }
+        outcome = await fn(gameId, body, io);
         return reply(ack, ackFromOutcome(gameId, outcome));
       } catch (err: any) {
         reply(ack, fail('BAD_REQUEST', String(err?.message || err)));

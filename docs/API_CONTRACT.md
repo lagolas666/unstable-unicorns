@@ -31,7 +31,7 @@
 // Response 4xx (отказ) — никакой обёртки, поля в корне:
 {
   message: string;          // человекочитаемое сообщение
-  // Поле code отсутствует в REST (только в socket-ack)
+  // Поле code отсутствует в обычных REST-отказах; исключения для стабильной классификации: BLOCKED (admission refusal) и stale_pending (см. §10).
   // + любые поля из ServiceError.extra:
   needTargets?: boolean;
   kind?: string;
@@ -46,6 +46,7 @@
 - `400` — большинство ошибок (WRONG_PHASE, NOT_YOUR_TURN, CARD_NOT_IN_HAND, NO_ACTION_POINTS, и т.д.)
 - `409` — требуется цель (`needTargets`, `needTargetPlayer`, `noSwapCandidates`)
 - `404` — игра или карта не найдена
+- `400` + `{ code: "BLOCKED", message }` — admission refusal до любых side effects для операций, временно исключённых из coordinator scope (включая `/playWithTargets` и redirect same-actor auto-resolve). Это явное исключение из общего правила выше: машинный код передаётся только для стабильной классификации отказа.
 
 ### 1.2 POST /playWithTargets — разыграть с полным набором целей
 
@@ -466,3 +467,134 @@ type SocketErrorCode =
 | 11.11.2026 | `PendingAction` переписан под реальные поля (`kind/actorId/chooserId`). |
 | 11.11.2026 | `GameState.turn` — `currentPlayerId`, `phase`, `has_drawn`. |
 | 11.11.2026 | Добавлен раздел «Расхождения» (D-1…D-7). |
+
+
+## 8. ContinuationV2 — архитектурный контракт V7-4 A
+
+Решения Даниила от 19.11.2026 для будущего continuation runtime:
+
+- Гарантия exactly-once ограничена живым процессом; crash recovery, durable storage, восстановление после рестарта и exactly-once доставки событий вне scope.
+- Под per-game mutex проверить окно, revision и права; выполнить шаг на isolated working copy state/pending/FIFO/continuation/logs и собрать события в локальный буфер. Ошибка — отбросить копию. Успех — атомарно заменить запись партии и увеличить revision. Никаких `EventBus.emit`, `socket.emit` или HTTP-ответа до commit.
+- После commit события публикуются с consumer idempotency key `rootId + windowId + revision`. Это tuple дедупликации повторов, но не гарантия доставки после crash. Уже опубликованные события не откатываются; «компенсация ранее отправленного» и durable compensation не входят в контракт.
+- Dispatcher намеренно меняется на stop-on-first-window → FIFO resume вместо прежнего продолжения обхода после постановки окна. Игра не в production.
+- Nested windows запрещены в V7-4 A: попытка вложенного окна должна вернуть `BLOCKED/400` до мутации живого состояния; поддержка — отдельный backlog-этап.
+- До реализации Бэкенд выполняет обязательный read-only side-effect audit путей direct `playCard` и `performPlayNow`, включая живые `entry.state` references, callbacks, EventBus listeners, timers и routes/socket side effects (`routes/game.ts:907–918`). Если изоляция пути не доказуема, этот путь временно отказывает в suspend/resume. Отчёт — часть handoff.
+- Первая реализация только direct `playCard` и `performPlayNow`; `playWithTargets` — следующий этап, пока разрешён явный `BLOCKED/400` при недоказуемой изоляции.
+
+**Очередность:** side-effect audit → review/приёмка → code implementation → после первых backend-коммитов Тестировщик пишет round-trip V2 и проверки гонки manual/timeout, повторного `windowId`, нескольких получателей/попыток, разных tails двух путей и swap-refusal. Контрактные изменения синхронизировать с этим разделом и `docs/GAME_RULES.md`. `nested-sacrifice`, crash recovery, `/draw`/`deferredDraw` вне scope.
+
+
+## 9. ContinuationV2 — финальный контракт Reaction Windows V2 (19.11.2026)
+
+Этот раздел и `GAME_RULES.md` § **Architecture Decisions for Reaction Windows V2 — Final** supersede противоречащие им ранние предложения V2 в этом документе. Это целевой API/runtime-контракт; до реализации не описывает уже работающую возможность.
+
+### 9.1 JSON-safe frame
+
+Continuation сериализуется как plain JSON object без ссылок на runtime-объекты, callbacks, EventBus или timer handles. Все отсутствующие nullable значения представлены `null`, не `undefined`; индексы — целые неотрицательные zero-based значения. Envelope сохраняет имена полей из принятой Backend-спецификации:
+
+```typescript
+type ContinuationV2 = {
+  version: 2;
+  frameId: string;
+  gameId: string;
+  operationId: string;
+  stateRevision: number;
+  catalogRevision: string | number;
+  windowId: string | null;
+  windowRevision: number | null;
+  deadlineMs: number | null;
+  status: 'open' | 'claimed' | 'resuming' | 'completed' | 'failed';
+  root: {
+    path: string; actorId: string; cardId: string; cardType: string;
+    hypnoCanceled: boolean;
+  };
+  stage: string;
+  effect: {
+    effectIndex: number; actionIndex: number;
+    prevSucceeded: boolean | null; anySucceeded: boolean | null;
+  };
+  draw: {
+    recipientIds: string[]; recipientIndex: number; attemptIndex: number;
+    quantity: number; drawn: number; targetPlayer: string | null;
+    optional: boolean; attemptedPlayerId: string | null;
+  };
+  trigger: {
+    event: string | null;
+    candidates: Array<{ ownerId: string; sourceCardId: string; effectIndex: number }>;
+    nextIndex: number;
+    activeCandidate: { ownerId: string; sourceCardId: string; effectIndex: number } | null;
+  };
+  context: {
+    selectedTargets: string[]; selectedPlayers: string[];
+    preventEffects: string[]; ignoreTargets: string[];
+    currentSourceId: string | null; currentStableEffectKey: string | null;
+    currentActionKind: string | null; scopeUnresolved: boolean;
+    optionalSkipped: unknown[]; optionalSkippedPublished: boolean;
+  };
+  finalizer: {
+    placement: string; effectsSuppressed: boolean;
+    nextPlayTriggerIndex: number; actionPointSpent: boolean;
+    playLogged: boolean; winChecked: boolean;
+  };
+  outcome: { actionSuccess: boolean | null; refusalCode: string | null };
+};
+```
+
+`stage` использует этапы из принятой спецификации (`VALIDATE`, `COST`, `COST_DONE`, `HAND_REMOVE`, `PLACED`, `ROOT_EFFECT`, `DRAW_ATTEMPT`, `TRIGGER_DISPATCH`, `WINDOW_OPEN`, `WINDOW_CLAIMED`, `RESUME`, `DRAW_COMMITTED`, `FINALIZE`, `COMPLETED`). Root branch, контекст, cursor и финализатор восстанавливаются согласно отчёту Backend. Кандидаты в `trigger.candidates` задают порядок идентификаторов, но `condition` и `while_source_in` оцениваются на актуальном state при достижении кандидата.
+
+Cursor договора: `effectIndex`/`actionIndex` обозначают приостановленный effect/action; `recipientIndex`/`attemptIndex` — следующую ещё не завершённую попытку (ожидающую dispatch при открытии окна); `trigger.nextIndex` — следующего необработанного кандидата. Завершённая длина цикла представляется индексом, равным `length`. После draw карта/зоны и курсор фиксируются одним шагом, чтобы не повторить attempt.
+
+### 9.2 Правила, отказы и revisions
+
+- Pre-draw единица — одна попытка выдачи одной карты одному получателю. При quantity > 1 каждая попытка имеет отдельное окно. Пустая колода решафлится до trigger dispatch; reshuffle не открывает окно. Только целый `quantity`; дробное значение отклоняется preflight до мутации.
+- Первая реализация принимает только `kind: draw` с целым quantity. Другие эффекты, любые стоимости, cancel и sacrifice отклоняются до мутации. `on_enter_stable` и trigger, открывающий окно, также отклоняются до мутации; поддержка enter-trigger — отдельный этап.
+- Первая реализация поддерживает direct `playCard` и `performPlayNow`. `playWithTargets` явно отклоняется `BLOCKED/400` до отдельного этапа.
+- Все resume операции выполняются под per-game mutex на рабочей копии state. Ошибка до публикации отбрасывает копию; crash recovery и восстановление после падения процесса вне scope. Публикация допускается только после commit.
+- `stateRevision` идентифицирует ревизию игрового состояния/checkpoint; `windowRevision` — версию конкретного окна. Claim/resume допустимы только при совпадении идентичности frame/window и revisions. Просроченный ответ либо проигравший конкурентный resolve получает HTTP `409` с `code: "stale"`, без мутаций. **Для Coordinator Contract V1 (§10) актуальный внешний код — `stale_pending`;** старое `stale` здесь относится только к историческому ContinuationV2 proposal и не является кодом нового контракта.
+- Ошибка после уже опубликованного окна переводит frame в `status: "failed"` и оставляет диагностируемое состояние; rollback опубликованных событий не обещается. Consumer dedup tuple: `(gameId, frameId, windowId, windowRevision, stateRevision)`; это не гарантия доставки после process crash.
+
+Наличие этих полей в документации не означает, что текущие REST/socket payloads уже реализуют ContinuationV2. До выхода runtime-кода обычные API-ответы и `PendingAction` остаются по соответствующим фактическим разделам этого контракта.
+
+
+## 10. Coordinator Contract V1 — pending identity и stale resolve
+
+> Решение Даниила от 19.11.2026. Этот раздел — целевой API-контракт для Coordinator V1; он supersedes конфликтующие описания scope и stale-кода в §8–9 для нового этапа A. Наличие полей здесь не означает, что runtime уже их возвращает.
+
+### PendingAction (Coordinator V1)
+
+Публичный pending включает стабильную идентичность окна и ревизию, по которым manual resolve и timeout конкурируют за единственный claim:
+
+```typescript
+type PendingAction = {
+  pendingId: string;          // уникальный идентификатор этого pending-окна
+  revision: number;           // revision, к которой относится окно/claim
+  status: 'open' | 'resolving';
+  // остальные поля PendingAction — согласно фактическому виду конкретного pending
+};
+```
+
+Каждый manual resolve и timeout атомарно claim-ит `(gameId, pendingId, revision)` под обязательным in-process coordinator. Первый валидный claimant переводит pending в `status: 'resolving'` и продолжает обработку ровно один раз. Запоздавший, повторный или проигравший конкурентный resolve ничего не мутирует и не запускает второй resolve.
+
+### Ошибка stale pending
+
+```http
+HTTP/1.1 409 Conflict
+Content-Type: application/json
+```
+
+```json
+{
+  "message": "Pending window is stale or already claimed",
+  "code": "stale_pending"
+}
+```
+
+`code` здесь — машинный код ошибки; это специальное расширение для stale resolve и не меняет общую форму других REST ошибок. REST-клиенты не должны повторять resolve с тем же pending: необходимо запросить актуальное состояние/окно.
+
+### Публикация
+
+Gameplay mutation выполняется на working copy под mutex, формирует ordered event batch, затем commit-ит запись и увеличивает revision; socket/EventBus publication допустима только после commit. Ошибка listener после commit означает ошибку доставки и не откатывает запись. Delivery guarantee — at-least-once с consumer deduplication, не exactly-once. Coordinator process-local: нет распределённой координации между процессами и crash recovery in-memory состояния.
+
+### Этапный охват
+
+A.1 — coordinator без gameplay; A.2 — `playCard`/`performPlayNow`, `resolvePendingNow` и timeout; A.3 — `turnStart`, `discard`, `passDraw`; A.4 — отдельная оценка `playWithTargets`. До подключения соответствующего writer его контракт не получает гарантий сериализации; `playWithTargets` до A.4 отказывает `BLOCKED/400`. Также в A.2 redirect same-actor auto-resolve отказывает `BLOCKED/400` до расхода карты, мутации state/pending/logs/timers и публикации; полная coordinator-миграция redirect не входит в A.2.

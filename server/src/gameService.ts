@@ -3,7 +3,13 @@ import { GameState, PlayerState } from './engine/state';
 import { resolveEffect, ResolveContext, resolveActions, executeForceDiscard, maybeInterceptMagicToHand, completeDeferredDestroy, updateStableEffects, isPlayPrevented } from './engine/executor';
 import { Card, Effect, Trigger } from '../../shared/src/types';
 import { games, LogEntry, Pending } from './gameStore';
+import type { GameEntry } from './gameStore';
+import { claimPending, createPendingIdentity, runGameTransaction } from './engine/gameTransaction';
+import type { GameTransactionContext, PendingClaim } from './engine/gameTransaction';
 import { handLimitFor } from './engine/handLimit';
+import { parseEnvelope } from './engine/continuation';
+import type { Continuation } from './engine/continuation';
+import { advanceGameFlowStep, isPlaytestMvpBasicCard, isPlaytestMvpState, PLAYTEST_MVP_EFFECTS, transitionGameFlow } from './engine/gameFlow';
 // Единый расчёт победителя живёт в engine/leader.ts: сервис и engine/executor используют его же,
 // чтобы не держать двух реализаций тай-брейкера.
 import { isUnicorn, countUnicornsForWin, leaderByUnicorns, maybeEndOnDeckEmpty } from './engine/leader';
@@ -88,27 +94,99 @@ export function hasUnicornOnPlayEffect(card: any): boolean {
 
 // Единая точка закрытия окна: pending снимается вместе со своим таймером,
 // иначе висящий setTimeout держит процесс (Jest did not exit).
-export function closePending(entry: any) {
-  if (!entry) return;
-  if (entry.pendingTimeout) {
-    try { clearTimeout(entry.pendingTimeout); } catch {}
-    entry.pendingTimeout = null;
+export function closePending(entry: any, transaction?: GameTransactionContext) {
+  const target = transaction?.entry ?? entry;
+  if (!target) return;
+  if (transaction) cancelPendingResolution(transaction.gameId, transaction);
+  else if (target.pendingTimeout) {
+    try { clearTimeout(target.pendingTimeout); } catch {}
+    target.pendingTimeout = null;
   }
-  entry.pending = null as any;
+  target.pending = null as any;
 }
 
 // Открывает следующую отложенную реакцию только после закрытия текущего окна.
-function openNextQueuedReaction(gameId: string): void {
-  const entry = games.get(gameId);
+function openNextQueuedReaction(gameId: string, transaction?: GameTransactionContext): void {
+  const entry = transaction?.entry ?? games.get(gameId);
   if (!entry || entry.pending || !entry.pendingQueue?.length) return;
   const next = entry.pendingQueue.shift()!;
   entry.pending = { kind: 'trigger_effect', ...next, expiresAt: Date.now() + 5000 } as any;
-  schedulePendingResolution(gameId, 5000);
+  if (transaction) schedulePendingResolution(gameId, 5000, transaction);
+  else schedulePendingResolution(gameId, 5000);
+}
+
+// Возобновляет только сериализуемую V1-цепочку play/effect/action/draw в ручном resolve.
+async function resumeEffectDrawContinuation(gameId: string, transaction: GameTransactionContext): Promise<void> {
+  const entry = transaction.entry;
+  if (entry.pending || entry.pendingQueue?.length || !entry.continuation) return;
+  const continuation = parseEnvelope(JSON.stringify(entry.continuation)) as Continuation;
+  if (continuation.frames.length < 4 || continuation.frames.length % 4 !== 0) throw new Error('Unsupported effect-draw continuation stack');
+  const prefix = continuation.frames.slice(0, -4);
+  const [play, effectFrame, actionFrame, drawFrame] = continuation.frames.slice(-4);
+  if (play.kind !== 'play' || effectFrame.kind !== 'effect' || actionFrame.kind !== 'action' || drawFrame.kind !== 'draw'
+    || play.cardId !== effectFrame.sourceId || effectFrame.sourceId !== actionFrame.sourceId
+    || effectFrame.effectIndex !== drawFrame.effectIndex || actionFrame.actionIndex !== drawFrame.actionIndex) {
+    throw new Error('Invalid effect-draw continuation stack');
+  }
+  const actor = entry.state.players.find(player => player.id === play.playerId);
+  const card = entry.state.cards[play.cardId] as any;
+  const effects = (card?.effects || []) as any[];
+  if (!actor || !effects[effectFrame.effectIndex]) throw new Error('Effect-draw continuation source is unavailable');
+  const { ctx } = ctxFor(gameId, transaction)!;
+  const saved = actionFrame.resumeState as any;
+  ctx.selectedTargets = saved?.selectedTargets || {};
+  ctx.selectedPlayers = saved?.selectedPlayers || {};
+  ctx.preventEffects = saved?.preventEffects || {};
+  ctx.ignoreTargets = saved?.ignoreTargets || {};
+  ctx.resumeFrames = { effect: effectFrame, action: actionFrame, draw: drawFrame };
+  (ctx as any).continuationPrefix = prefix;
+  ctx.playFrame = play;
+  await resolveEffect(ctx, actor, play.cardId, effects[effectFrame.effectIndex]);
+  if (ctx.suspended) return;
+  ctx.resumeFrames = undefined;
+  if (play.stage === 'trigger_effect') {
+    if (prefix.length) {
+      entry.continuation = { version: 1, frames: prefix } as any;
+      await resumeEffectDrawContinuation(gameId, transaction);
+    } else {
+      delete (entry as any).continuation;
+    }
+    return;
+  }
+  for (let effectIndex = effectFrame.effectIndex + 1; effectIndex < effects.length; effectIndex += 1) {
+    const effect = effects[effectIndex];
+    if (effect?.trigger !== 'on_play' && effect?.trigger !== 'immediate') continue;
+    ctx.playFrame = { ...play, cursor: effectIndex };
+    await resolveEffect(ctx, actor, play.cardId, effect);
+    if (ctx.suspended) return;
+  }
+  if (card.type === 'magic' || card.type === 'instant') {
+    entry.state.discard ||= [];
+    if (!entry.state.discard.includes(play.cardId)) entry.state.discard.push(play.cardId);
+    const owner = entry.state.players.find(player => player.id === play.playerId);
+    if (owner && !owner.discard.includes(play.cardId)) owner.discard.push(play.cardId);
+  }
+  const triggers: Trigger[] = ['on_opponent_play'];
+  if (isUnicornCard(card.type)) triggers.push('on_opponent_plays_unicorn');
+  if (card.type === 'upgrade' || card.type === 'downgrade') triggers.push('on_opponent_plays_upgrade_downgrade');
+  if (card.type === 'magic') triggers.push('on_opponent_plays_spell');
+  if (card.type === 'instant' && String(card.instant_subtype || '') === 'neigh') triggers.push('on_opponent_plays_neigh');
+  for (const trigger of triggers) await dispatchTrigger(ctx, actor.id, trigger, play.cardId);
+  actor.action_points = Math.max(0, (actor.action_points || 0) - 1);
+  entry.logs.push({ t: Date.now(), type: 'play', playerId: actor.id, details: { cardId: play.cardId, name: card.name, via: 'performPlayNow' } });
+  const winner = checkWin(entry.state);
+  if (winner && !(entry.state as any).winnerId) (entry.state as any).winnerId = winner;
+  if (prefix.length) {
+    entry.continuation = { version: 1, frames: prefix } as any;
+    await resumeEffectDrawContinuation(gameId, transaction);
+  } else {
+    delete (entry as any).continuation;
+  }
 }
 
 // Продолжаем официальный добор только после закрытия всех окон реакций.
-async function resumeDeferredDraw(gameId: string): Promise<void> {
-  const entry = games.get(gameId);
+async function resumeDeferredDraw(gameId: string, transaction?: GameTransactionContext): Promise<void> {
+  const entry = transaction?.entry ?? games.get(gameId);
   const deferred = (entry as any)?.deferredDraw;
   if (!entry || !deferred || entry.pending || entry.pendingQueue?.length) return;
   if (deferred.canceled) {
@@ -118,26 +196,101 @@ async function resumeDeferredDraw(gameId: string): Promise<void> {
     entry.logs.push({ t: Date.now(), type: 'draw', playerId: deferred.playerId, details: { mode: 'official', qty: 0, via: deferred.via, canceled: true } });
     return;
   }
-  await drawCard(gameId, deferred.playerId, { via: deferred.via });
-  delete (entry as any).deferredDraw;
+  const result = await drawCard(gameId, deferred.playerId, { via: deferred.via }, transaction);
+  if (result.ok) delete (entry as any).deferredDraw;
+}
+
+async function resolveTimedOutTriggerEffect(gameId: string, pendingId: string): Promise<void> {
+  await runGameTransaction(gameId, async (_working, transaction) => {
+    const entry = transaction.entry;
+    const pending = entry.pending as any;
+    if (!pending || pending.kind !== 'trigger_effect' || pending.pendingId !== pendingId || pending.status !== 'resolving') return;
+
+    if ((pending.cancelLevel || 0) > 0) {
+      entry.logs.push({ t: Date.now(), type: 'react', playerId: pending.lastCancelBy, details: { kind: 'cancel', window: 'trigger_effect' } });
+    } else if (pending.hypnorog?.cancel) {
+      entry.logs.push({ t: Date.now(), type: 'react', playerId: pending.hypnorog.by, details: { kind: 'hypnorog', source: pending.sourceCardId, effectIdx: pending.effectIdx, auto: false } });
+    } else if (pending.optional === true) {
+      entry.logs.push({ t: Date.now(), type: 'debug', details: { where: 'pendingTimeout.trigger_effect', event: 'optional_declined', sourceCardId: pending.sourceCardId } } as any);
+    } else {
+      const actor = entry.state.players.find(player => player.id === pending.actorId);
+      const card = entry.state.cards[pending.sourceCardId] as any;
+      const effect = (card?.effects || [])[pending.effectIdx] as any;
+      if (actor && effect && (effect.trigger === 'when_destroyed' || effect.trigger === 'on_play' || effect.trigger === 'on_enter_stable'
+        || String(effect.trigger || '').startsWith('on_opponent_'))) {
+        const { ctx } = ctxFor(gameId, transaction)!;
+        if (pending.intercept?.receiverPlayerId) ctx.selectedPlayers = { [pending.sourceCardId]: pending.intercept.receiverPlayerId } as any;
+        if (pending.redirects?.toTargetId) ctx.selectedTargets = { [pending.sourceCardId]: [pending.redirects.toTargetId] } as any;
+        if (pending.preventEffects) ctx.preventEffects = pending.preventEffects;
+        if (pending.ignoreTargets) ctx.ignoreTargets = pending.ignoreTargets;
+        await resolveEffect(ctx, actor, pending.sourceCardId, effect);
+      }
+    }
+
+    closePending(entry, transaction);
+    openNextQueuedReaction(gameId, transaction);
+    if (!entry.pending && entry.continuation) await resumeEffectDrawContinuation(gameId, transaction);
+    await resumeDeferredDraw(gameId, transaction);
+  });
 }
 
 // Helper: schedule auto-resolution of a pending play after a timeout; resets existing timer
-export function schedulePendingResolution(gameId: string, delayMs: number = 5000) {
-  const entry = games.get(gameId);
+export function schedulePendingResolution(gameId: string, delayMs: number = 5000, transaction?: GameTransactionContext) {
+  const entry = transaction?.entry ?? games.get(gameId);
   if (!entry) return;
-  if (entry.pendingTimeout) {
-    try { clearTimeout(entry.pendingTimeout); } catch {}
-  }
   const expiresAt = Date.now() + delayMs;
   if (entry.pending && typeof (entry.pending as any).expiresAt !== 'undefined') {
     (entry.pending as any).expiresAt = expiresAt;
   }
+  if (transaction) {
+    transaction.stageTimerCancel(committed => clearPendingTimer(committed));
+    transaction.stageTimerSchedule(committed => installPendingResolutionTimer(gameId, committed, delayMs, expiresAt));
+    return;
+  }
+  installPendingResolutionTimer(gameId, entry, delayMs, expiresAt);
+}
+
+/** Отмена таймера pending с отложенным side effect для транзакционного контекста. */
+export function cancelPendingResolution(gameId: string, transaction?: GameTransactionContext): void {
+  const entry = transaction?.entry ?? games.get(gameId);
+  if (!entry) return;
+  if (transaction) {
+    transaction.stageTimerCancel(committed => clearPendingTimer(committed));
+    return;
+  }
+  clearPendingTimer(entry);
+}
+
+function clearPendingTimer(entry: { pendingTimeout?: any }): void {
+  if (!entry.pendingTimeout) return;
+  try { clearTimeout(entry.pendingTimeout); } catch {}
+  entry.pendingTimeout = null;
+}
+
+function installPendingResolutionTimer(gameId: string, entry: any, delayMs: number, expiresAt: number): void {
+  clearPendingTimer(entry);
+  if (entry.pending && typeof entry.pending.expiresAt !== 'undefined') {
+    entry.pending.expiresAt = expiresAt;
+  }
+  const remainingMs = Math.max(0, expiresAt - Date.now());
+  const pending = entry.pending;
+  if (!pending) return;
+  const handLimitWindow = pending.kind === 'await_choice' && (pending as any).purpose === 'hand_limit';
+  // Для legacy-окон без coordinator revision фиксируем базовую ревизию до создания identity.
+  entry.revision ??= 0;
+  const identity = createPendingIdentity(pending, entry.revision);
+  const claim: PendingClaim = { gameId, pendingId: identity.pendingId!, revision: identity.revision! };
   entry.pendingTimeout = setTimeout(async () => {
-    const e = games.get(gameId);
-    if (!e) return;
+    if (handLimitWindow) return;
+    const result = await claimPending(claim);
+    if (!result.claimed) return;
+    const e = result.entry;
     const p = e.pending as any;
     if (!p) return;
+    if (p.kind === 'trigger_effect') {
+      await resolveTimedOutTriggerEffect(gameId, claim.pendingId);
+      return;
+    }
     // D1b: таймер не исполняет эффект в мёртвой партии. Иначе через 5 с после победы
     // performPlayNow досрочно доводил розыгрыш (destroy снимал юникорна у соперника).
     if (gameOverError(e.state)) {
@@ -277,7 +430,7 @@ export function schedulePendingResolution(gameId: string, delayMs: number = 5000
       await resumeDeferredDraw(gameId);
       return;
     }
-  }, delayMs);
+  }, remainingMs);
 }
 
 // Лимит руки объявлен в game/config.ts; здесь реэкспорт ради routes/game.ts (L15).
@@ -341,16 +494,27 @@ export function checkWin(state: GameState): string | null {
   return null;
 }
 
-export function ctxFor(id: string): { ctx: ResolveContext; current: PlayerState } | undefined {
-  const g = games.get(id);
-  if (!g) return undefined;
+export function ctxFor(id: string, transaction?: GameTransactionContext): { ctx: ResolveContext; current: PlayerState } | undefined {
+  const live = games.get(id);
+  if (!live) return undefined;
+  const g = transaction?.entry ?? live;
   const current = g.state.players.find((p) => p.id === g.state.turn.currentPlayerId)!;
   const ctx: ResolveContext = {
     state: g.state,
     bus: g.bus,
-    // журнал партии: события движка без своего канала (решафл сброса) пишутся сюда
+    entry: g,
+    suspendContinuation: (stack: Continuation) => {
+      const prefix = (ctx as any).continuationPrefix as Continuation['frames'] | undefined;
+      const combined = prefix?.length ? { version: 1 as const, frames: [...prefix, ...stack.frames] } : stack;
+      g.continuation = parseEnvelope(JSON.stringify(combined)) as any;
+    },
+    // журнал партии: события движка без своего канала (решафлу сброса) пишутся сюда
     logs: g.logs,
   } as any;
+  (ctx as any).stagePublish = (effect: (committed: GameEntry) => void): void => {
+    if (!transaction) throw new Error('Publication staging requires a game transaction');
+    transaction.stagePublish(effect);
+  };
   // Прокидываем колбэк для инициирования окна реакций триггеров
   (ctx as any).requestReactionWindow = (params: { trigger: 'when_destroyed' | 'when_enters' | 'on_opponent_play' | 'on_opponent_plays_neigh' | 'on_opponent_plays_spell' | 'on_opponent_plays_unicorn' | 'on_opponent_plays_upgrade_downgrade' | 'on_opponent_pull_baby' | 'on_opponent_sacrifices' | 'on_opponent_unicorn_effect' | 'on_opponent_would_draw'; actorId: string; sourceCardId: string; effectIdx: number; uncounterable?: boolean; allow_intercept?: boolean; optional?: boolean; }) => {
     const entry = g;
@@ -413,7 +577,8 @@ export function ctxFor(id: string): { ctx: ResolveContext; current: PlayerState 
       ;
       const appLike: any = (global as any).appRef; // not available here; we will emit via req handlers on changes
     } catch {}
-    schedulePendingResolution(id, 5000);
+    if (transaction) schedulePendingResolution(id, 5000, transaction);
+    else schedulePendingResolution(id, 5000);
   };
   // Окно выбора защитника (force_discard, Puppetmaster). Открываем, если нет другого окна, кроме play
   // (play перекрываем, как и requestReactionWindow). Иначе false — движок сбросит карту сам.
@@ -434,14 +599,66 @@ export function ctxFor(id: string): { ctx: ResolveContext; current: PlayerState 
       expiresAt: Date.now() + 5000,
     } as any;
     entry.logs.push({ t: Date.now(), type: 'debug', details: { where: 'requestChoice', event: 'await_choice', chooserId: params.chooserId, options: params.options, remaining: params.remaining } } as any);
-    schedulePendingResolution(id, 5000);
+    if (transaction) schedulePendingResolution(id, 5000, transaction);
+    else schedulePendingResolution(id, 5000);
     return true;
   };
   return { ctx, current };
 }
 
-export async function performPlayNow(entry: { state: GameState; bus: EventBus; logs: any[]; pending?: any }, player: PlayerState, gameId: string, cardId: string) {
+export async function performPlayNow(entry: { state: GameState; bus: EventBus; logs: any[]; pending?: any }, player: PlayerState, gameId: string, cardId: string, transaction?: GameTransactionContext) {
   const { state } = entry;
+  if (isPlaytestMvpState(state)) {
+    const card = state.cards[cardId] as any;
+    if (!isPlaytestMvpBasicCard(card)) return { ok: false, error: 'Card is not available in playtest MVP' } as const;
+    if (state.turn.currentPlayerId !== player.id || player.id !== state.flow?.activePlayerId) {
+      return { ok: false, error: 'Not the active player' } as const;
+    }
+    if (state.turn.phase !== 'action' || state.flow?.stage !== 'active_turn') {
+      return { ok: false, error: 'Not in action phase' } as const;
+    }
+    if (!state.turn.has_drawn) return { ok: false, error: 'Official draw is required before playing' } as const;
+    if (entry.pending) return { ok: false, error: 'Another action pending' } as const;
+    if ((player.action_points || 0) <= 0) return { ok: false, error: 'No action points' } as const;
+    const idx = player.hand.indexOf(cardId);
+    if (idx < 0) return { ok: false, error: 'Card not in hand' } as const;
+    transitionGameFlow(state, 'card_play_started', player.id);
+    transitionGameFlow(state, 'effect_resolution_started', player.id);
+    const program = PLAYTEST_MVP_EFFECTS[String(card.type)] || [];
+    const operationId = state.flow!.operationId;
+    for (let step = 0; step < program.length; step += 1) {
+      // The effect instruction is explicitly data-shaped and its cursor is single-use.
+      const instruction = program[step];
+      if (instruction.kind === 'move_card') {
+        if (instruction.from !== 'hand' || instruction.to !== 'stable' || instruction.owner !== 'active_player'
+          || player.hand.indexOf(cardId) < 0) {
+          return { ok: false, error: 'Invalid playtest MVP effect step' } as const;
+        }
+        player.hand.splice(player.hand.indexOf(cardId), 1);
+        player.stable.push(cardId);
+      } else if (instruction.kind === 'check_win') {
+        const winner = checkWin(state);
+        if (winner && !(state as any).winnerId) (state as any).winnerId = winner;
+        if (winner) {
+          advanceGameFlowStep(state, operationId, step);
+          player.action_points = Math.max(0, (player.action_points || 0) - 1);
+          entry.logs.push({ t: Date.now(), type: 'play', playerId: player.id, details: { cardId, name: card.name, via: 'playtest_mvp' } });
+          state.flow!.resolvedOperationIds.push(operationId);
+          state.flow!.step = null;
+          transitionGameFlow(state, 'game_finished');
+          break;
+        }
+      }
+      advanceGameFlowStep(state, operationId, step);
+    }
+    if ((state.flow?.stage as string | undefined) !== 'finished') {
+      transitionGameFlow(state, 'effect_resolution_completed', player.id);
+      player.action_points = Math.max(0, (player.action_points || 0) - 1);
+      entry.logs.push({ t: Date.now(), type: 'play', playerId: player.id, details: { cardId, name: card.name, via: 'playtest_mvp' } });
+      transitionGameFlow(state, 'card_play_completed', player.id);
+    }
+    return { ok: true } as const;
+  }
   // Б1: фаза ДЕЙСТВИЙ пропущена в этом ходу (Нянярог). Проверка стоит ДО изъятия карты
   // из руки и закрывает ВСЕ входы: playCard, REST playWithTargets и колбэк таймера окна.
   {
@@ -457,7 +674,7 @@ export async function performPlayNow(entry: { state: GameState; bus: EventBus; l
   const card = state.cards[cardId];
   // ВАЖНО: использовать ctxFor(gameId), чтобы в контекст была инъектирована
   // requestReactionWindow. Иначе триггеры (например, when_destroyed) не откроют pending окно.
-  const base = ctxFor(gameId)!;
+  const base = ctxFor(gameId, transaction)!;
   // Inject reaction overrides from pending window (redirect target / intercept steal) and prefilled choices
   const pend = (entry as any).pending;
   const preTargets = pend?.prefill?.targets && Array.isArray(pend.prefill.targets) ? { [cardId]: pend.prefill.targets as string[] } : undefined;
@@ -565,12 +782,16 @@ export async function performPlayNow(entry: { state: GameState; bus: EventBus; l
   }
   // Trigger on_play/immediate effects unless Hypnorog canceled them during pending
   const pLocalExec = (entry as any).pending;
+  (ctxFinal as any).playFrame = { kind: 'play', playerId: player.id, cardId, stage: 'effects', cursor: 0 };
   const hypnoCanceledExec = !!(pLocalExec && pLocalExec.kind === 'play' && pLocalExec.cardId === cardId && pLocalExec.hypnorog && pLocalExec.hypnorog.cancel);
   if (!hypnoCanceledExec) {
     const effects = (card?.effects as any as Effect[]) || [];
-    for (const ef of effects) {
+    for (let effectIndex = 0; effectIndex < effects.length; effectIndex += 1) {
+      const ef = effects[effectIndex];
       if ((ef as any).trigger === 'on_play' || (ef as any).trigger === 'immediate') {
+        (ctxFinal as any).playFrame = { kind: 'play', playerId: player.id, cardId, stage: 'effects', cursor: effectIndex };
         await resolveEffect(ctxFinal as any, player, cardId, ef);
+        if ((ctxFinal as any).suspended) return { ok: true } as const;
       }
     }
   }
@@ -656,9 +877,10 @@ export async function playCard(
   gameId: string,
   playerId: string,
   cardIdRaw: string,
-  opts?: { targets?: string[]; targetPlayerId?: string; chosenCostTargets?: string[] }
+  opts?: { targets?: string[]; targetPlayerId?: string; chosenCostTargets?: string[] },
+  transaction?: GameTransactionContext
 ): Promise<PlayResult> {
-  const entry = games.get(gameId);
+  const entry = transaction?.entry ?? games.get(gameId);
   if (!entry) return fail('GAME_NOT_FOUND', 'Game not found', 404);
   const { state } = entry;
   // D1: после победы партия окончена — действия запрещены до любых мутаций
@@ -672,6 +894,9 @@ export async function playCard(
   }
   const player = current;
   const cardId = String(cardIdRaw || '');
+  if (isPlaytestMvpState(state) && playerId !== current.id) {
+    return fail('NOT_YOUR_TURN', 'Not your turn', 400);
+  }
 
   // Фаза действия и очки действия
   if (state.turn.phase !== 'action') return fail('WRONG_PHASE', 'Not in action phase', 400);
@@ -683,8 +908,23 @@ export async function playCard(
     }
   }
   if (player.action_points <= 0) return fail('NO_ACTION_POINTS', 'No action points', 400);
+  if (isPlaytestMvpState(state) && !state.turn.has_drawn) {
+    return fail('WRONG_PHASE', 'Complete the official draw before playing a card', 409);
+  }
   const idx = player.hand.indexOf(cardId);
   if (idx === -1) return fail('CARD_NOT_IN_HAND', 'Card not in hand', 400);
+  const card = state.cards[cardId];
+  if (isPlaytestMvpState(state) && !isPlaytestMvpBasicCard(card)) {
+    return fail('BAD_REQUEST', 'Card is not available in playtest MVP', 400);
+  }
+  if (isPlaytestMvpState(state) && (entry.pending || state.flow?.stage !== 'active_turn' || state.flow.activePlayerId !== player.id)) {
+    return fail('PENDING_ACTION', 'Game is not accepting actions in the current state', 409);
+  }
+  if (isPlaytestMvpState(state)) {
+    const played = await performPlayNow(entry as any, player, gameId, cardId, transaction);
+    if (!played.ok) return fail('BAD_REQUEST', played.error, 400);
+    return { ok: true, state, logs: entry.logs, pending: undefined, openedWindow: false };
+  }
   // Objection: владелец не может играть Ржание до конца своего хода
   if (player.noNeighUntilEndOfTurn) {
     const cd = state.cards[cardId] as any;
@@ -694,7 +934,7 @@ export async function playCard(
   }
 
   // Карты с destroy/steal/sacrifice требуют явной цели
-  const card = state.cards[cardId];
+  // `card` was read before validation above; no state mutation occurs before this point.
   // Регистрируем безусловные эффекты источников, находящихся в стойлах.
   updateStableEffects(state);
   if (isPlayPrevented(state, player, card)) return fail('BAD_REQUEST', 'Card play is blocked by a stable effect', 400);
@@ -840,14 +1080,14 @@ export async function playCard(
         ...(prefillPlayer ? { playerId: prefillPlayer } : {})
       };
     }
-    schedulePendingResolution(gameId, 5000);
+    schedulePendingResolution(gameId, 5000, transaction);
     entry.logs.push({ t: Date.now(), type: 'play', playerId: player.id, details: { pending: 'play', cardId, via: 'autoWindow' } });
     return { ok: true, state, logs: entry.logs, pending: entry.pending, openedWindow: true };
   }
 
   // Временно убираем из руки, в стойло кладём только после оплаты стоимости
   player.hand.splice(idx, 1);
-  const { ctx } = ctxFor(gameId)!;
+  const { ctx } = ctxFor(gameId, transaction)!;
   // BUG-SWAP-04: на прямом пути (без окна реакции) исполнитель читает выбор игрока из
   // ctx.selectedPlayers[currentSourceId]. Без этой строки swap с выбранным соперником не
   // обменивал руки и молча возвращал false.
@@ -969,8 +1209,8 @@ export async function playCard(
 }
 
 // Завершение хода. playerId на этом этапе не проверяется — добавим при маппинге socket.id.
-export async function endTurn(gameId: string): Promise<EndTurnResult> {
-  const entry = games.get(gameId);
+export async function endTurn(gameId: string, playerIdRaw?: string, transaction?: GameTransactionContext): Promise<EndTurnResult> {
+  const entry = transaction?.entry ?? games.get(gameId);
   if (!entry) return fail('GAME_NOT_FOUND', 'Game not found', 404);
   const { state } = entry;
   // D1: после победы партия окончена — действия запрещены до любых мутаций
@@ -979,6 +1219,35 @@ export async function endTurn(gameId: string): Promise<EndTurnResult> {
     if (over) return over;
   }
   const current = state.players.find((p) => p.id === state.turn.currentPlayerId)!;
+  if (isPlaytestMvpState(state)) {
+    const actorId = String(playerIdRaw || '');
+    if (!actorId || !state.players.some((player) => player.id === actorId)) return fail('BAD_REQUEST', 'Player not found', 404);
+    if (actorId !== state.turn.currentPlayerId) return fail('NOT_YOUR_TURN', 'Not your turn', 400);
+    if (!current || current.id !== state.flow?.activePlayerId) return fail('NOT_YOUR_TURN', 'Not your turn', 400);
+    if (state.turn.phase !== 'action' || state.flow?.stage !== 'active_turn' || entry.pending) {
+      return fail('WRONG_PHASE', 'Cannot end turn in the current game state', 409);
+    }
+    if (!state.turn.has_drawn) return fail('WRONG_PHASE', 'Complete the official draw before ending the turn', 409);
+    const winner = checkWin(state);
+    if (winner && !(state as any).winnerId) (state as any).winnerId = winner;
+    if (winner) {
+      transitionGameFlow(state, 'game_finished');
+      entry.logs.push({ t: Date.now(), type: 'end', playerId: current.id, details: { winnerId: winner } });
+      return { ok: true, state, logs: entry.logs };
+    }
+    transitionGameFlow(state, 'turn_passing', actorId);
+    const index = state.players.findIndex((player) => player.id === current.id);
+    const next = state.players[(index + 1) % state.players.length];
+    if (!next) return fail('BAD_REQUEST', 'Next player not found', 400);
+    state.turn.currentPlayerId = next.id;
+    state.turn.phase = 'begin_turn';
+    state.turn.has_drawn = false;
+    state.turn.skippedPhases = [];
+    next.action_points = 1;
+    transitionGameFlow(state, 'turn_passed');
+    entry.logs.push({ t: Date.now(), type: 'end', playerId: current.id, details: { nextPlayerId: next.id, ruleset: 'playtest_mvp' } });
+    return { ok: true, state, logs: entry.logs };
+  }
   // BUG-01: окно самосброса уже открыто — эффекты конца хода повторно не исполняем,
   // иначе on_turn_end сработал бы дважды за один ход. Отдаём то же окно.
   {
@@ -987,7 +1256,7 @@ export async function endTurn(gameId: string): Promise<EndTurnResult> {
       return { ok: true, state, logs: entry.logs, pending: pend };
     }
   }
-  const { ctx } = ctxFor(gameId)!;
+  const { ctx } = ctxFor(gameId, transaction)!;
   // Эффекты on_turn_end текущего игрока
   let resolved = 0;
   for (const cid of current.stable) {
@@ -1005,10 +1274,10 @@ export async function endTurn(gameId: string): Promise<EndTurnResult> {
   // (правило UU). Авто-сброса нет: открываем окно await_choice purpose 'hand_limit'.
   const limit = currentHandLimit(state, current);
   if (current.hand.length > limit) {
-    openHandLimitWindow(gameId, current, limit);
+    openHandLimitWindow(gameId, current, limit, transaction);
     return { ok: true, state, logs: entry.logs, pending: entry.pending };
   }
-  return finishTurn(gameId, entry, current, resolved);
+  return finishTurn(gameId, entry, current, resolved, transaction);
 }
 
 // Окно самосброса по лимиту руки: сколько живёт окно до повторной проверки (карту не берёт).
@@ -1016,8 +1285,8 @@ const HAND_LIMIT_WINDOW_MS = 5000;
 
 // Окно самосброса по лимиту руки (BUG-01). chooser = актор = текущий игрок.
 // Таймер для purpose 'hand_limit' карту не выбирает и окно не закрывает (см. schedulePendingResolution).
-function openHandLimitWindow(gameId: string, current: PlayerState, limit: number): void {
-  const entry = games.get(gameId);
+function openHandLimitWindow(gameId: string, current: PlayerState, limit: number, transaction?: GameTransactionContext): void {
+  const entry = transaction?.entry ?? games.get(gameId);
   if (!entry) return;
   const remaining = current.hand.length - limit;
   entry.pending = {
@@ -1033,11 +1302,11 @@ function openHandLimitWindow(gameId: string, current: PlayerState, limit: number
   } as any;
   entry.logs.push({ t: Date.now(), type: 'debug', details: { where: 'endTurn', event: 'await_choice', purpose: 'hand_limit', chooserId: current.id, remaining } } as any);
   // Окно должно быть живым: таймер поднимается, но карту за игрока не выбирает.
-  schedulePendingResolution(gameId, HAND_LIMIT_WINDOW_MS);
+  schedulePendingResolution(gameId, HAND_LIMIT_WINDOW_MS, transaction);
 }
 
 // Хвост конца хода: победа, снятие флагов, передача хода. Вызывается и из endTurn, и из finishAwaitChoice.
-function finishTurn(gameId: string, entry: any, current: PlayerState, resolved: number): EndTurnResult {
+function finishTurn(gameId: string, entry: any, current: PlayerState, resolved: number, transaction?: GameTransactionContext): EndTurnResult {
   const { state } = entry;
   // Победа после эффектов конца хода (до передачи хода)
   const winnerEnd = checkWin(state);
@@ -1065,9 +1334,10 @@ export type DrawResult = { ok: true; state: GameState; logs: LogEntry[] } | Serv
 export async function drawCard(
   gameId: string,
   playerIdRaw: string,
-  opts?: { via?: 'rest' | 'socket' }
+  opts?: { via?: 'rest' | 'socket' },
+  transaction?: GameTransactionContext,
 ): Promise<DrawResult> {
-  const entry = games.get(gameId);
+  const entry = transaction?.entry ?? games.get(gameId);
   if (!entry) return fail('GAME_NOT_FOUND', 'Game not found', 404);
   const { state } = entry;
   // D1: после победы партия окончена — действия запрещены до любых мутаций
@@ -1079,6 +1349,9 @@ export async function drawCard(
   if (!current) return fail('BAD_REQUEST', 'Current player not found', 400);
 
   const playerId = String(playerIdRaw || '');
+  if (isPlaytestMvpState(state) && playerId !== current.id) {
+    return fail('NOT_YOUR_TURN', 'Not your turn', 400);
+  }
   // Чужой playerId отсекается до любых мутаций: рука не должна пополняться не в свой ход
   if (playerId) {
     if (!state.players.some((p) => p.id === playerId)) {
@@ -1089,6 +1362,9 @@ export async function drawCard(
 
   // Добор разрешён только из begin_turn; пустая колода — не отказ (паритет с прежним роутом)
   if (state.turn.phase !== 'begin_turn') return fail('WRONG_PHASE', 'Not in begin_turn', 400);
+  if (isPlaytestMvpState(state) && (entry.pending || state.flow?.stage !== 'active_turn' || state.flow.activePlayerId !== current.id || state.turn.has_drawn)) {
+    return fail('WRONG_PHASE', 'Draw is not available in the current game state', 409);
+  }
 
   // Б1: фаза ДОБОРА пропущена в этом ходу (Предвидение): карту не берём,
   // перетасовка сброса и maybeEndOnDeckEmpty НЕ срабатывают, сразу фаза действий.
@@ -1110,11 +1386,37 @@ export async function drawCard(
   }
 
   const via: 'rest' | 'socket' = opts?.via === 'socket' ? 'socket' : 'rest';
+  // The vanilla playtest has no instant reactions, so the mandatory draw is resolved directly.
+  if (isPlaytestMvpState(state)) {
+    let quantity = 0;
+    if ((state.deck?.length ?? 0) === 0 && (state.discard?.length ?? 0) > 0) {
+      const deck = state.discard!.slice();
+      for (let i = deck.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [deck[i], deck[j]] = [deck[j], deck[i]];
+      }
+      state.deck = deck;
+      state.discard = [];
+    }
+    if ((state.deck?.length ?? 0) === 0) maybeEndOnDeckEmpty(state);
+    const top = (state.deck || []).pop();
+    if (top) {
+      current.hand.push(top);
+      quantity = 1;
+    }
+    state.turn.has_drawn = true;
+    state.turn.phase = 'action';
+    entry.logs.push({ t: Date.now(), type: 'draw', playerId: current.id, details: { mode: 'official', qty: quantity, via } });
+    const winner = checkWin(state);
+    if (winner && !(state as any).winnerId) (state as any).winnerId = winner;
+    if (winner) transitionGameFlow(state, 'game_finished');
+    return { ok: true, state, logs: entry.logs };
+  }
   if ((entry as any).deferredDraw && entry.pending) return fail('BAD_REQUEST', 'A reaction is pending', 409);
   if (!state.turn.has_drawn && !(entry as any).deferredDraw) {
     if (entry.pending) return fail('BAD_REQUEST', 'A reaction is pending', 409);
     (entry as any).deferredDraw = { playerId: current.id, via, canceled: false };
-    const { ctx } = ctxFor(gameId)!;
+    const { ctx } = ctxFor(gameId, transaction)!;
     await dispatchTrigger(ctx, current.id, 'on_opponent_would_draw' as Trigger);
     if (entry.pending) return { ok: true, state, logs: entry.logs };
     delete (entry as any).deferredDraw;
@@ -1195,23 +1497,26 @@ async function runReaction(
   body: any,
   io: any,
   name: string,
-  impl: (req: any, res: any) => any,
+  impl: (req: any, res: any, transaction?: GameTransactionContext) => any,
+  transaction?: GameTransactionContext,
 ): Promise<RouteOutcome> {
   const { req, res, outcome } = routeShim(gameId, body, io);
   // D1b: партия окончена — ни одна реакция не проходит. Проверка стоит до impl,
   // поэтому тело обработчика не успевает мутировать состояние (карта не уходит из руки,
   // cancelLevel не растёт, pending не пересобирается).
   {
-    const g = games.get(gameId);
+    const g = transaction?.entry ?? games.get(gameId);
     if (g) {
       const over = gameOverError(g.state);
       if (over) return { ok: false, http: over.http, body: { message: over.message, ...(over.extra || {}) } };
     }
   }
   try {
-    await impl(req, res);
+    await impl(req, res, transaction);
   } catch (e: any) {
+    if (transaction) throw e;
     // Исключение внутри реакции не должно ронять процесс сокета
+    console.error(`[${name}]`, e);
     return { ok: false, http: 500, body: { message: String((e && e.message) || e), where: name } };
   }
   return outcome();
@@ -1271,9 +1576,9 @@ export function canReact(state: GameState, pending: any, reactorId: string, inst
 }
 
 /** POST /api/game/:id/react/redirect */
-export async function reactRedirect(gameId: string, body: any = {}, io?: any): Promise<RouteOutcome> {
+export async function reactRedirect(gameId: string, body: any = {}, io?: any, transaction?: GameTransactionContext): Promise<RouteOutcome> {
   return runReaction(gameId, body, io, 'reactRedirect', async (req: any, res: any) => {
-      const entry = games.get(req.params.id);
+      const entry = transaction?.entry ?? games.get(req.params.id);
       if (!entry) return res.status(404).json({ message: 'Game not found', code: 'GAME_NOT_FOUND' });
       const { state } = entry;
       let pending = entry.pending as any;
@@ -1307,7 +1612,7 @@ export async function reactRedirect(gameId: string, body: any = {}, io?: any): P
           const result = await (async () => {
             // Сформируем выбранные цели в контексте: performPlayNow создаёт свой ctx, но он берёт selectedTargets из base.ctx,
             // которые мы уже прокинули при playWithTargets в entry.pending.preTargets. performPlayNow внутри сам учитывает ctxFor.
-            return await performPlayNow(entry as any, actor, req.params.id, (pending as any).cardId);
+            return await performPlayNow(entry as any, actor, req.params.id, (pending as any).cardId, transaction);
           })();
           if (!result.ok) {
             console.debug('[redirect] Auto-resolve play failed before redirect', { error: result.error });
@@ -1478,15 +1783,17 @@ export async function reactRedirect(gameId: string, body: any = {}, io?: any): P
       // Update pending
       entry.pending = { ...pending, redirects: { toTargetId, by: reactor.id, at: Date.now() } } as any;
       // Reset reaction window timer
-      schedulePendingResolution(req.params.id, 5000);
+      schedulePendingResolution(req.params.id, 5000, transaction);
       entry.logs.push({ t: Date.now(), type: 'react', playerId: reactor.id, details: { kind: 'redirect', toTargetId, instantCardId: instantId } });
-      try {
-        const io: any = (req.app as any).get('io');
-        io?.to?.(`game:${req.params.id}`)?.emit?.('pending_update', entry.pending);
-        io?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', entry.logs.slice(-100));
-      } catch {}
+      if (!transaction) {
+        try {
+          const socketIo: any = (req.app as any).get('io');
+          socketIo?.to?.(`game:${req.params.id}`)?.emit?.('pending_update', entry.pending);
+          socketIo?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', entry.logs.slice(-100));
+        } catch {}
+      }
       res.json({ pending: entry.pending });
-  });
+  }, transaction);
 }
 
 /** POST /api/game/:id/react/intercept_steal */
@@ -1688,9 +1995,9 @@ export async function reactIgnoreTarget(gameId: string, body: any = {}, io?: any
 }
 
 /** POST /api/game/:id/react/neigh */
-export async function reactNeigh(gameId: string, body: any = {}, io?: any): Promise<RouteOutcome> {
+export async function reactNeigh(gameId: string, body: any = {}, io?: any, transaction?: GameTransactionContext): Promise<RouteOutcome> {
   return runReaction(gameId, body, io, 'reactNeigh', async (req: any, res: any) => {
-      const entry = games.get(req.params.id);
+      const entry = transaction?.entry ?? games.get(req.params.id);
       if (!entry) return res.status(404).json({ message: 'Game not found' });
       const { state } = entry;
       const by = req.body?.byPlayerId ? String(req.body.byPlayerId) : '';
@@ -1753,16 +2060,18 @@ export async function reactNeigh(gameId: string, body: any = {}, io?: any): Prom
       (entry.pending as any).lastCancelCardId = instantId;
       entry.logs.push({ t: Date.now(), type: 'react', playerId: reactor.id, details: { kind: subtype, cancelLevel: (entry.pending as any).cancelLevel, instantCardId: instantId } });
       // Событие возникает после оплаты карты и не заменяет текущее окно.
-      const reactionContext = ctxFor(gameId);
+      const reactionContext = ctxFor(gameId, transaction);
       if (reactionContext) await dispatchTrigger(reactionContext.ctx, reactor.id, 'on_opponent_plays_neigh', instantId);
-      // Restart timer
-      schedulePendingResolution(req.params.id, 5000);
-      try {
-        const io: any = (req.app as any).get('io');
-        io?.to?.(`game:${req.params.id}`)?.emit?.('state_update', state);
-        io?.to?.(`game:${req.params.id}`)?.emit?.('pending_update', entry.pending);
-        io?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', entry.logs.slice(-100));
-      } catch {}
+      // Таймер и Socket-публикация должны пережить только успешный commit; REST сохраняет прежнее поведение.
+      schedulePendingResolution(req.params.id, 5000, transaction);
+      if (!transaction) {
+        try {
+          const io: any = (req.app as any).get('io');
+          io?.to?.(`game:${req.params.id}`)?.emit?.('state_update', state);
+          io?.to?.(`game:${req.params.id}`)?.emit?.('pending_update', entry.pending);
+          io?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', entry.logs.slice(-100));
+        } catch {}
+      }
       res.json({ pending: entry.pending, state });
   });
 }
@@ -2003,9 +2312,9 @@ export async function reactRewind(gameId: string, body: any = {}, io?: any): Pro
 }
 
 /** POST /api/game/:id/react/super_neigh */
-export async function reactSuperNeigh(gameId: string, body: any = {}, io?: any): Promise<RouteOutcome> {
+export async function reactSuperNeigh(gameId: string, body: any = {}, io?: any, transaction?: GameTransactionContext): Promise<RouteOutcome> {
   return runReaction(gameId, body, io, 'reactSuperNeigh', async (req: any, res: any) => {
-      const entry = games.get(req.params.id);
+      const entry = transaction?.entry ?? games.get(req.params.id);
       if (!entry) return res.status(404).json({ message: 'Game not found' });
       const { state } = entry;
       const pending: any = entry.pending;
@@ -2051,14 +2360,16 @@ export async function reactSuperNeigh(gameId: string, body: any = {}, io?: any):
       // Накопление веса отмены, как в reactNeigh: Super Neigh добавляет 2 поверх уже набранного
       const was = (entry.pending as any).cancelLevel || 0;
       entry.pending = { ...pending, cancelLevel: was + 2, lastCancelBy: reactor.id, lastCancelCardId: instantId } as any;
-      schedulePendingResolution(req.params.id, 5000);
+      schedulePendingResolution(req.params.id, 5000, transaction);
       entry.logs.push({ t: Date.now(), type: 'react', playerId: reactor.id, details: { kind: 'super_neigh', cancelLevel: (entry.pending as any).cancelLevel, instantCardId: instantId } });
-      try {
-        const io: any = (req.app as any).get('io');
-        io?.to?.(`game:${req.params.id}`)?.emit?.('state_update', state);
-        io?.to?.(`game:${req.params.id}`)?.emit?.('pending_update', entry.pending);
-        io?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', entry.logs.slice(-100));
-      } catch {}
+      if (!transaction) {
+        try {
+          const io: any = (req.app as any).get('io');
+          io?.to?.(`game:${req.params.id}`)?.emit?.('state_update', state);
+          io?.to?.(`game:${req.params.id}`)?.emit?.('pending_update', entry.pending);
+          io?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', entry.logs.slice(-100));
+        } catch {}
+      }
       return res.json({ pending: entry.pending, state });
   });
 }
@@ -2272,12 +2583,12 @@ export async function reactObjection(gameId: string, body: any = {}, io?: any): 
 // cardId — владелец сбрасывает карту из руки, цель остаётся в стойле.
 // null — отказ или таймаут: уничтожение проходит штатно (completeDeferredDestroy).
 // Окно закрывается до продолжения.
-export async function resolveArchangelWindow(gameId: string, pending: any, cardId: string | null): Promise<void> {
-  const entry = games.get(gameId);
+export async function resolveArchangelWindow(gameId: string, pending: any, cardId: string | null, transaction?: GameTransactionContext): Promise<void> {
+  const entry = transaction?.entry ?? games.get(gameId);
   if (!entry) return;
   const owner = entry.state.players.find((p) => p.id === pending.chooserId);
   const deferred = pending.deferred || null;
-  closePending(entry);
+  closePending(entry, transaction);
   if (!owner) return;
   if (cardId) {
     const idx = owner.hand.indexOf(cardId);
@@ -2289,15 +2600,15 @@ export async function resolveArchangelWindow(gameId: string, pending: any, cardI
   }
   if (!deferred) return;
   entry.logs.push({ t: Date.now(), type: 'debug', details: { event: 'archangel_prevent', decision: 'decline', chooserId: owner.id, targetCardId: deferred.cardId, kind: deferred.kind } } as any);
-  const { ctx } = ctxFor(gameId)!;
+  const { ctx } = ctxFor(gameId, transaction)!;
   await completeDeferredDestroy(ctx, owner, deferred.zone, deferred.cardId, deferred.kind);
 }
 
 /** POST /api/game/:id/resolvePending */
 // Завершение окна await_choice: защитник сбрасывает выбранную карту, затем цепочка force_discard продолжается.
 // Окно снимаем до продолжения, иначе новое окно упрётся в «уже открыто» (requestChoice).
-export function finishAwaitChoice(gameId: string, pending: any, cardId: string, chosenByPlayer: boolean): void {
-  const entry = games.get(gameId);
+export function finishAwaitChoice(gameId: string, pending: any, cardId: string, chosenByPlayer: boolean, transaction?: GameTransactionContext): void {
+  const entry = transaction?.entry ?? games.get(gameId);
   if (!entry) return;
   const chooser = entry.state.players.find((p) => p.id === pending.chooserId);
   if (!chooser) return;
@@ -2305,36 +2616,45 @@ export function finishAwaitChoice(gameId: string, pending: any, cardId: string, 
   if (idx === -1) return;
   chooser.hand.splice(idx, 1);
   chooser.discard.push(cardId);
-  const { ctx } = ctxFor(gameId)!;
-  maybeInterceptMagicToHand(ctx, chooser, cardId);
+  const { ctx } = ctxFor(gameId, transaction)!;
   entry.logs.push({ t: Date.now(), type: 'debug', details: { event: 'force_discard', chooserId: chooser.id, cardId, chosenByPlayer, remaining: pending.remaining } } as any);
-  closePending(entry);
+  closePending(entry, transaction);
   if (pending.purpose === 'hand_limit') {
+    maybeInterceptMagicToHand(ctx, chooser, cardId);
     // BUG-01: самосброс по лимиту. Рука > лимита — окно переоткрываем, иначе завершаем ход.
     const limitNow = currentHandLimit(entry.state, chooser);
     if (chooser.hand.length > limitNow) {
-      openHandLimitWindow(gameId, chooser, limitNow);
+      openHandLimitWindow(gameId, chooser, limitNow, transaction);
     } else {
-      finishTurn(gameId, entry, chooser, 0);
+      finishTurn(gameId, entry, chooser, 0, transaction);
     }
     return;
   }
   const owner = entry.state.players.find((p) => p.id === pending.actorId);
   const left = Number(pending.remaining) || 0;
   if (owner && left > 0) {
-    // Продолжаем цепочку: защитники, уже сбросившие карту, пропускаются.
+    // При продолжении повторно учитываем текущий слот выбора; уже выбравшие игроки пропускаются через done.
     (ctx as any).currentSourceId = pending.sourceCardId ?? undefined;
-    executeForceDiscard(ctx, owner, left, [...(pending.done || []), chooser.id]);
-    (ctx as any).currentSourceId = undefined;
+    try {
+      executeForceDiscard(ctx, owner, left + 1, [...(pending.done || []), chooser.id]);
+    } finally {
+      (ctx as any).currentSourceId = undefined;
+    }
   }
+  maybeInterceptMagicToHand(ctx, chooser, cardId);
 }
 
 export async function resolvePendingNow(gameId: string, body: any = {}, io?: any): Promise<RouteOutcome> {
-  return runReaction(gameId, body, io, 'resolvePendingNow', async (req: any, res: any) => {
-      const entry = games.get(req.params.id);
+  let rejectedOutcome: RouteOutcome | null = null;
+  try {
+    return await runGameTransaction(gameId, async (_working, tx) => {
+      const outcome = await runReaction(
+    gameId, body, io, 'resolvePendingNow', async (req: any, res: any) => {
+      const transaction = tx;
+      let entry = transaction.entry;
       if (!entry) return res.status(404).json({ message: 'Game not found' });
-      const { state } = entry;
-      const pending = entry.pending;
+      let state = entry.state;
+      let pending = entry.pending;
       if (!pending || (pending.kind !== 'play' && pending.kind !== 'turn_start_effect' && pending.kind !== 'trigger_effect' && (pending as any).kind !== 'await_choice')) return res.status(400).json({ message: 'Nothing pending', code: 'nothing_pending' });
       // Окно реакции закрывает только его актор: посторонний не должен закрывать чужое окно
       // и тем лишать соперников права сыграть Neigh (дефект класса #50, путь resolve_pending).
@@ -2348,28 +2668,42 @@ export async function resolvePendingNow(gameId: string, body: any = {}, io?: any
         || (byPlayerId && windowOwner && String(windowOwner) !== byPlayerId)) {
         return res.status(400).json({ message: 'Not your reaction window', code: 'BAD_REQUEST' });
       }
-      if (pending.kind === 'play') {
-        const actor = state.players.find((p) => p.id === pending.actorId)!;
+      // Проверяем отказы до claim, чтобы ошибочный ввод не переводил окно в resolving.
+      if (pending && (pending as any).kind === 'play') {
+        const actor = state.players.find((p) => p.id === (pending as any).actorId)!;
         if (state.turn.currentPlayerId !== actor.id || state.turn.phase !== 'action') {
           return res.status(400).json({ message: 'Not actor turn/phase', code: 'WRONG_PHASE' });
         }
+      }
+      if ((pending as any).kind === 'await_choice' && !(
+        (pending as any).purpose === 'archangel_prevent' && req.body?.decline === true
+      )) {
+        const chooser = state.players.find((p) => p.id === (pending as any).chooserId);
+        const chosenId = String(req.body?.cardId || '');
+        if (!chooser || !chosenId || !chooser.hand.includes(chosenId) || !((pending as any).options || []).includes(chosenId)) {
+          return res.status(400).json({ message: 'Card not in chooser hand', code: 'CARD_NOT_IN_HAND' });
+        }
+      }
+      if ((pending as any).status === 'resolving') return res.status(409).json({ message: 'Pending window is stale or already claimed', code: 'stale_pending' });
+      if (pending.kind === 'play') {
+        const actor = state.players.find((p) => p.id === pending.actorId)!;
         if ((pending as any).cancelLevel && (pending as any).cancelLevel > 0) {
           resolveCancelledPlay(state, pending as any);
-          entry.pending = null as any;
+          closePending(entry, transaction);
         } else {
-          const result = await performPlayNow(entry as any, actor, req.params.id, (pending as any).cardId);
+          const result = await performPlayNow(entry as any, actor, req.params.id, (pending as any).cardId, transaction);
           if (!result.ok) return res.status(400).json({ message: result.error, code: 'BAD_REQUEST' });
           // Не затираем окно, открытое внутри эффекта (await_choice).
-          if (entry.pending === pending) entry.pending = null;
+          if (entry.pending === pending) closePending(entry, transaction);
         }
       } else if (pending.kind === 'turn_start_effect') {
         // для тестов — ручное досрочное резолвинг окно начала хода
         if ((pending as any).cancelLevel && (pending as any).cancelLevel > 0) {
           entry.logs.push({ t: Date.now(), type: 'react', playerId: (pending as any).lastCancelBy, details: { kind: 'cancel', window: 'turn_start_effect' } });
-          entry.pending = null as any;
+          closePending(entry, transaction);
         } else {
           const actor = state.players.find(p => p.id === (pending as any).actorId)!;
-          const ctx: ResolveContext = { state, bus: entry.bus, logs: entry.logs } as any;
+          const { ctx } = ctxFor(req.params.id, transaction)!;
           const card = state.cards[(pending as any).sourceCardId] as any;
           const eff = ((card?.effects as any[]) || [])[Number((pending as any).effectIdx)] as any;
           if ((pending as any).intercept?.receiverPlayerId) {
@@ -2397,19 +2731,19 @@ export async function resolvePendingNow(gameId: string, body: any = {}, io?: any
               }
             });
           } catch {}
-          await resolveEffect(ctx, actor, (pending as any).sourceCardId, eff);
-          entry.pending = null as any;
+          if (eff) await resolveEffect(ctx, actor, (pending as any).sourceCardId, eff);
+          closePending(entry, transaction);
         }
       } else if (pending.kind === 'trigger_effect') {
         if ((pending as any).cancelLevel && (pending as any).cancelLevel > 0) {
           entry.logs.push({ t: Date.now(), type: 'react', playerId: (pending as any).lastCancelBy, details: { kind: 'cancel', window: 'trigger_effect' } });
-          entry.pending = null as any;
+          closePending(entry, transaction);
         } else if ((pending as any).optional === true) {
           // V7-4: optional-реакция (on_opponent_*): исполнение только при явном confirm:true от владельца окна,
           // иначе (skip/таймаут/без confirm) — отказ без исполнения.
           const ownerP = state.players.find(p => p.id === (pending as any).actorId)!;
           if (req.body?.confirm === true) {
-            const ctxP: ResolveContext = { state, bus: entry.bus, logs: entry.logs } as any;
+            const ctxP = ctxFor(req.params.id, transaction)!.ctx;
             const cardP = state.cards[(pending as any).sourceCardId] as any;
             const effP = ((cardP?.effects as any[]) || [])[Number((pending as any).effectIdx)] as any;
             if ((pending as any).intercept?.receiverPlayerId) {
@@ -2417,6 +2751,9 @@ export async function resolvePendingNow(gameId: string, body: any = {}, io?: any
             }
             if ((pending as any).preventEffects) (ctxP as any).preventEffects = (pending as any).preventEffects;
             if ((pending as any).ignoreTargets) (ctxP as any).ignoreTargets = (pending as any).ignoreTargets;
+            if (entry.continuation) {
+              (ctxP as any).continuationPrefix = parseEnvelope(JSON.stringify(entry.continuation)).frames;
+            }
             if (effP) {
               const isDirectDrawCancel = (action: any) => action.kind === 'cancel'
                 && (action.targets?.scope ?? action.target?.scope) === 'stack';
@@ -2432,10 +2769,10 @@ export async function resolvePendingNow(gameId: string, body: any = {}, io?: any
           } else {
             entry.logs.push({ t: Date.now(), type: 'debug', details: { where: 'resolvePending.trigger_effect', event: 'optional_declined', sourceCardId: (pending as any).sourceCardId } });
           }
-          entry.pending = null as any;
+          closePending(entry, transaction);
         } else {
           const actor = state.players.find(p => p.id === (pending as any).actorId)!;
-          const ctx: ResolveContext = { state, bus: entry.bus, logs: entry.logs } as any;
+          const ctx = ctxFor(req.params.id, transaction)!.ctx;
           if ((pending as any).intercept?.receiverPlayerId) {
             (ctx as any).selectedPlayers = { [(pending as any).sourceCardId]: (pending as any).intercept.receiverPlayerId } as any;
           }
@@ -2447,6 +2784,9 @@ export async function resolvePendingNow(gameId: string, body: any = {}, io?: any
           }
           if ((pending as any).ignoreTargets) {
             (ctx as any).ignoreTargets = (pending as any).ignoreTargets;
+          }
+          if (entry.continuation) {
+            (ctx as any).continuationPrefix = parseEnvelope(JSON.stringify(entry.continuation)).frames;
           }
           const card = state.cards[(pending as any).sourceCardId] as any;
           const eff = ((card?.effects as any[]) || [])[Number((pending as any).effectIdx)] as any;
@@ -2467,8 +2807,8 @@ export async function resolvePendingNow(gameId: string, body: any = {}, io?: any
               }
             });
           } catch {}
-          await resolveEffect(ctx, actor, (pending as any).sourceCardId, eff);
-          entry.pending = null as any;
+          if (eff) await resolveEffect(ctx, actor, (pending as any).sourceCardId, eff);
+          closePending(entry, transaction);
         }
       } else if ((pending as any).kind === 'await_choice') {
         // Окно выбора защитника: отвечает chooser, карта обязана лежать в его руке и среди options.
@@ -2476,30 +2816,36 @@ export async function resolvePendingNow(gameId: string, body: any = {}, io?: any
         if ((pending as any).purpose === 'archangel_prevent') {
           // Замена уничтожения (Архангел): отказ (decline) или выбор карты. Без ответа окно ждёт.
           if (req.body?.decline === true) {
-            await resolveArchangelWindow(req.params.id, pending as any, null);
+          await resolveArchangelWindow(req.params.id, pending as any, null, transaction);
           } else {
             const chosenId = String(req.body?.cardId || '');
-            if (!chooser || !chosenId || !chooser.hand.includes(chosenId) || !((pending as any).options || []).includes(chosenId)) {
-              return res.status(400).json({ message: 'Card not in chooser hand', code: 'CARD_NOT_IN_HAND' });
-            }
-            await resolveArchangelWindow(req.params.id, pending as any, chosenId);
+          await resolveArchangelWindow(req.params.id, pending as any, chosenId, transaction);
           }
         } else {
           const chosenId = String(req.body?.cardId || '');
-          if (!chooser || !chosenId || !chooser.hand.includes(chosenId) || !((pending as any).options || []).includes(chosenId)) {
-            return res.status(400).json({ message: 'Card not in chooser hand', code: 'CARD_NOT_IN_HAND' });
-          }
-          finishAwaitChoice(req.params.id, pending as any, chosenId, true);
+          finishAwaitChoice(req.params.id, pending as any, chosenId, true, transaction);
         }
       }
-      openNextQueuedReaction(req.params.id);
-      await resumeDeferredDraw(req.params.id);
-      try {
-        const io: any = (req.app as any).get('io');
-        io?.to?.(`game:${req.params.id}`)?.emit?.('state_update', state);
-        io?.to?.(`game:${req.params.id}`)?.emit?.('pending_update', (entry.pending as any) || null);
-        io?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', entry.logs.slice(-100));
-      } catch {}
-      res.json(entry.pending ? { pending: entry.pending, state } : state);
-  });
+      openNextQueuedReaction(req.params.id, transaction);
+      if (!entry.pending && entry.continuation) await resumeEffectDrawContinuation(req.params.id, transaction!);
+      await resumeDeferredDraw(req.params.id, transaction);
+      if (entry.pending) res.json({ state: entry.state, pending: entry.pending });
+      else res.json(entry.state);
+      transaction!.stagePublish(committed => {
+        io?.to?.(`game:${req.params.id}`)?.emit?.('state_update', committed.state);
+        io?.to?.(`game:${req.params.id}`)?.emit?.('pending_update', committed.pending || null);
+        io?.to?.(`game:${req.params.id}`)?.emit?.('logs_update', committed.logs.slice(-100));
+      });
+      }, tx);
+      if (!outcome.ok) {
+        rejectedOutcome = outcome;
+        throw new Error('Pending resolution rejected');
+      }
+      return outcome;
+    });
+  } catch (e: any) {
+    if (rejectedOutcome) return rejectedOutcome;
+    console.error('[resolvePendingNow]', e);
+    return { ok: false, http: 500, body: { message: String((e && e.message) || e), where: 'resolvePendingNow' } };
+  }
 }

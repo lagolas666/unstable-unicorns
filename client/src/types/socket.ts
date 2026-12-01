@@ -203,5 +203,7 @@ export interface LobbyRoom {
   maxPlayers: number;
   players: string[];
   status: 'waiting' | 'in_progress';
+  /** Shared gameStore id once the room has started. */
+  gameId?: string;
   createdAt: number;
 }

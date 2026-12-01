@@ -4,6 +4,8 @@ export type Room = {
   maxPlayers: number;
   players: string[];
   status: 'waiting' | 'in_progress';
+  ownerId: string;
+  gameId?: string;
   createdAt: number;
 };
 
@@ -11,9 +13,17 @@ class LobbyStore {
   private rooms: Map<string, Room> = new Map();
   private nextId = 1;
 
-  createRoom(name: string, maxPlayers: number = 8): Room {
+  createRoom(name: string, maxPlayers: number, ownerId: string): Room {
     const id = `R${this.nextId++}`;
-    const room: Room = { id, name, maxPlayers, players: [], status: 'waiting', createdAt: Date.now() };
+    const room: Room = {
+      id,
+      name,
+      maxPlayers,
+      ownerId,
+      players: [ownerId],
+      status: 'waiting',
+      createdAt: Date.now(),
+    };
     this.rooms.set(id, room);
     return room;
   }
@@ -42,11 +52,13 @@ class LobbyStore {
     return r;
   }
 
-  startRoom(id: string): Room | null {
+  startRoom(id: string, gameId?: string, players?: string[]): Room | null {
     const r = this.rooms.get(id);
     if (!r) return null;
     if (r.status === 'in_progress') return r;
+    if (players) r.players = [...players];
     r.status = 'in_progress';
+    if (gameId) r.gameId = gameId;
     return r;
   }
 }

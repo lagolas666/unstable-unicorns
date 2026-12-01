@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import catalog from '../../data/catalog.v2.json';
 import Card from '../models/Card';
 
 type AnyEffect = any;
@@ -267,6 +268,42 @@ router.get('/count', async (req, res) => {
     res.json({ total });
   } catch (err) {
     res.status(500).json({ message: 'Failed to count cards' });
+  }
+});
+
+// GET /api/cards/vocabulary — словарь значений из каталога без обращения к БД.
+router.get('/vocabulary', (_req, res) => {
+  const kinds = new Set<string>();
+  const triggers = new Set<string>();
+  for (const card of catalog) {
+    for (const effect of card.effects || []) {
+      if (typeof effect.trigger === 'string' && effect.trigger.trim()) triggers.add(effect.trigger);
+      for (const action of effect.actions || []) {
+        if (typeof action.kind === 'string' && action.kind.trim()) kinds.add(action.kind);
+      }
+    }
+  }
+  res.json({ kinds: [...kinds].sort(), triggers: [...triggers].sort() });
+});
+
+// GET /api/cards/featured/random — случайные активные карты каталога.
+router.get('/featured/random', async (_req, res) => {
+  try {
+    const cards = await Card.aggregate([
+      { $match: { active: true } },
+      { $sample: { size: 2 } },
+      { $project: { _id: 1, name: 1, type: 1, description: 1, image: 1, effects: 1 } },
+    ]);
+    res.json(cards.map((card) => ({
+      id: String(card._id),
+      name: card.name,
+      type: card.type,
+      description: card.description,
+      image: card.image ?? null,
+      effects: card.effects,
+    })));
+  } catch {
+    res.status(500).json({ error: 'Failed to fetch featured cards' });
   }
 });
 

@@ -49,7 +49,14 @@ export type PendingTriggerEffect = {
   lastCancelBy?: string;
   hypnorog?: { cancel?: boolean; by?: string; discardCardId?: string };
 } | null;
-export type Pending = PendingPlay | PendingPrompt | PendingTurnStartEffect | PendingTriggerEffect | null;
+export type Pending = ((PendingPlay | PendingPrompt | PendingTurnStartEffect | PendingTriggerEffect) & {
+  /** Уникальный идентификатор pending-окна для coordinator claim. */
+  pendingId?: string;
+  /** Версия entry, к которой относится pending-окно. */
+  revision?: number;
+  /** Устанавливается атомарным manual/timeout claim. */
+  status?: 'open' | 'resolving';
+}) | null;
 
 // V7-4: реакция on_opponent_*, ожидающая открытия, пока владелец другого trigger_effect-окна
 // отвечает. Порядок очереди = порядок скана стабильов в dispatchTrigger (data-driven).
@@ -67,10 +74,62 @@ export type JsonValue = null | boolean | number | string | JsonValue[] | { [key:
 export type ContinuationEnvelope = { version: 1; frames: JsonValue[] };
 
 // Полное состояние одной игры в памяти процесса
-export type GameEntry = { state: GameState; bus: EventBus; logs: LogEntry[]; pending: Pending; pendingTimeout?: any; pendingQueue?: QueuedReaction[]; continuation?: ContinuationEnvelope };
+export type GameEntry = {
+  state: GameState;
+  bus: EventBus;
+  logs: LogEntry[];
+  pending: Pending;
+  pendingTimeout?: any;
+  pendingQueue?: QueuedReaction[];
+  continuation?: ContinuationEnvelope;
+  /** Версия содержимого entry; увеличивается при coordinator commit. */
+  revision?: number;
+};
+
+const generations = new Map<string, number>();
+const nextGeneration = (gameId: string): void => {
+  generations.set(gameId, (generations.get(gameId) ?? 0) + 1);
+};
+
+class VersionedGamesMap extends Map<string, GameEntry> {
+  override set(gameId: string, entry: GameEntry): this {
+    nextGeneration(gameId);
+    return super.set(gameId, entry);
+  }
+
+  override delete(gameId: string): boolean {
+    const deleted = super.delete(gameId);
+    if (deleted) nextGeneration(gameId);
+    return deleted;
+  }
+
+  override clear(): void {
+    const gameIds = [...this.keys()];
+    super.clear();
+    for (const gameId of gameIds) nextGeneration(gameId);
+  }
+
+  /** Замена содержимого под lock без инвалидации собственной coordinator lease. */
+  commit(gameId: string, expected: GameEntry, generation: number, entry: GameEntry): boolean {
+    if (this.get(gameId) !== expected || getGameGeneration(gameId) !== generation) return false;
+    super.set(gameId, entry);
+    return true;
+  }
+}
 
 // Единственное хранилище игр. Общий объект для REST-роутов и socket-слоя.
-export const games = new Map<string, GameEntry>();
+// Существующие set/delete/clear отслеживают generation coordinator.
+export const games = new VersionedGamesMap();
+
+/** Generation меняется при внешнем replace/delete, включая прямые вызовы games.set/delete. */
+export function getGameGeneration(gameId: string): number {
+  return generations.get(gameId) ?? 0;
+}
+
+/** Атомарная проверка lease и запись coordinator working copy. */
+export function commitGameEntry(gameId: string, expected: GameEntry, generation: number, entry: GameEntry): boolean {
+  return games.commit(gameId, expected, generation, entry);
+}
 
 // --- Тонкие accessors для socket-слоя: чтобы он не зависел от формы Map ---
 

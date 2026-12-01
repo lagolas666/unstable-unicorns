@@ -35,6 +35,7 @@ const CardSchema = new Schema(
       ],
       required: true,
     },
+    source_zone: { type: String, required: false },
     subtype: { type: String, default: '' },
     mask: { type: String, required: false },
     description: { type: String, default: '' },

@@ -55,8 +55,12 @@ test('BUG-01: таймер окна hand_limit не автоподбирает �
   const { resolvePendingNow } = await import('../src/gameService');
   const picked: any = await resolvePendingNow(id, { playerId: 'p1', cardId: 'h' });
   expect(picked.ok).toBe(true);
-  expect(entry.pending).toBeFalsy();
-  expect(entry.state.players[0].hand).toHaveLength(7);
-  expect(entry.state.players[0].discard).toEqual(['h']);
-  expect(entry.state.turn.currentPlayerId).toBe('p2');
+  // resolvePendingNow commits via the transactional coordinator, which REPLACES the game
+  // entry in games (new revision). The entry captured before resolve is stale, so read
+  // the fresh entry via games.get(id) before asserting (per MEMORY/PROJECT_MAP freshness rule).
+  const freshEntry: any = games.get(id);
+  expect(freshEntry.pending).toBeFalsy();
+  expect(freshEntry.state.players[0].hand).toHaveLength(7);
+  expect(freshEntry.state.players[0].discard).toEqual(['h']);
+  expect(freshEntry.state.turn.currentPlayerId).toBe('p2');
 });

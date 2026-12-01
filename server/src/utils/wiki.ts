@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { uploadsDir } from './uploads';
 
 export function guessTypeFromText(text: string): string {
   const t = (text || '').toLowerCase();
@@ -39,8 +40,7 @@ export async function saveImageToUploads(imageUrl: string): Promise<string> {
   else if (ct.includes('gif')) ext = '.gif';
 
   const hash = crypto.createHash('md5').update(imageUrl).digest('hex');
-  const uploadsRoot = path.resolve(process.cwd(), 'uploads');
-  const wikiDir = path.join(uploadsRoot, 'wiki');
+  const wikiDir = path.join(uploadsDir, 'wiki');
   if (!fs.existsSync(wikiDir)) fs.mkdirSync(wikiDir, { recursive: true });
   const fileName = `${hash}${ext}`;
   const filePath = path.join(wikiDir, fileName);

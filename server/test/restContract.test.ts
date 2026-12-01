@@ -1,10 +1,12 @@
 import request from 'supertest';
 import express from 'express';
 import gameRouter from '../src/routes/game';
+import testHelpersRouter from '../src/routes/testHelpers';
 
 const app = express();
 app.use(express.json());
 app.use('/api/game', gameRouter);
+app.use('/api/game', testHelpersRouter);
 
 describe('REST Contract (real engine)', () => {
   let gameId: string;

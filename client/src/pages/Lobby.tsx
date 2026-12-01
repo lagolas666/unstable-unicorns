@@ -34,9 +34,10 @@ import woodTable from '../assets/home/wood-table.png';
 
 /** Сколько игроков минимум нужно, чтобы создать игру в gameStore. */
 const MIN_PLAYERS = 2;
+const MAX_PLAYERS = 8;
 
 /** Интервал обновления списка комнат, мс. */
-const ROOMS_POLL_MS = 4000;
+const ROOMS_POLL_MS = 1500;
 
 /** Радужная лессировка дерева (слои 17:34900/17:35026) — как на Home. */
 const glaze = `linear-gradient(90deg, ${homeMenu.rainbow.join(', ')})`;
@@ -45,32 +46,55 @@ const glaze = `linear-gradient(90deg, ${homeMenu.rainbow.join(', ')})`;
 const LILAC = palette.atlasLilac;
 const VIOLET = palette.atlasViolet;
 
+type LobbyRoomWithOwner = LobbyRoom & { ownerId: string };
+type LobbyStartResponse = LobbyRoomWithOwner & { gameId: string };
+
 export default function LobbyPage() {
   const pal = usePalette();
   const { mode, setMode } = useThemeMode();
   const dark = mode === 'dark';
   const rtt = useRtt();
 
-  const [rooms, setRooms] = useState<LobbyRoom[]>([]);
+  const [rooms, setRooms] = useState<LobbyRoomWithOwner[]>([]);
   const [roomName, setRoomName] = useState('');
   const [nicknameInput, setNicknameInput] = useState<string>(() => getNickname());
   const [joinedRoom, setJoinedRoom] = useState<string | null>(null);
+  const joinedRoomRef = useRef<string | null>(null);
+  const roomsRequestId = useRef(0);
   const [createdGameId, setCreatedGameId] = useState<string | null>(null);
+  const [waitingGameId, setWaitingGameId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const playerId = useRef<string>(getPlayerId());
   const navigate = useNavigate();
 
   /** Список комнат — единственный периодический запрос, чтобы видеть новых игроков. */
+  const selectRoom = (roomId: string | null) => {
+    joinedRoomRef.current = roomId;
+    roomsRequestId.current += 1;
+    setJoinedRoom(roomId);
+  };
+
+  /** Список комнат обновляется периодически, чтобы видеть новых игроков. */
   const fetchRooms = useCallback(async () => {
+    const requestId = ++roomsRequestId.current;
     try {
       const res = await fetch(`${getServerOrigin()}/api/lobby/rooms`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-      setRooms(Array.isArray(data) ? (data as LobbyRoom[]) : []);
+      if (requestId !== roomsRequestId.current) return;
+      const nextRooms = Array.isArray(data) ? (data as LobbyRoomWithOwner[]) : [];
+      setRooms(nextRooms);
+      const selectedRoomId = joinedRoomRef.current;
+      const currentRoom = nextRooms.find((room) => room.id === selectedRoomId);
+      if (selectedRoomId && !currentRoom) selectRoom(null);
+      if (currentRoom?.status === 'in_progress' && currentRoom.gameId) navigate(`/room/${currentRoom.gameId}`);
     } catch {
-      setError('Не удалось получить список комнат — сервер недоступен');
+      if (requestId === roomsRequestId.current) {
+        setError('Не удалось обновить список комнат — проверьте соединение с сервером');
+      }
     }
-  }, []);
+  }, [navigate]);
 
   useEffect(() => {
     void fetchRooms();
@@ -86,13 +110,16 @@ export default function LobbyPage() {
       const res = await fetch(`${getServerOrigin()}/api/lobby/create`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: roomName.trim() }),
+        body: JSON.stringify({ name: roomName.trim(), maxPlayers: MAX_PLAYERS, playerId: playerId.current }),
       });
       if (!res.ok) {
-        setError('Не удалось создать комнату');
+        const data = await res.json().catch(() => ({}));
+        setError(data?.code === 'invalid_room_capacity' ? 'Вместимость комнаты должна быть от 2 до 8 игроков' : data?.error || 'Не удалось создать комнату');
         return;
       }
+      const created = (await res.json()) as LobbyRoomWithOwner;
       setRoomName('');
+      selectRoom(created.id);
       await fetchRooms();
     } catch {
       setError('Не удалось создать комнату — сервер недоступен');
@@ -117,10 +144,16 @@ export default function LobbyPage() {
         });
         if (!res.ok) {
           const data = await res.json().catch(() => ({}));
-          setError(data?.error === 'Unable to join room' ? 'Комната заполнена' : 'Не удалось войти в комнату');
+          const messages: Record<string, string> = {
+            room_full: 'Комната заполнена',
+            room_already_started: 'Партия уже началась, войти нельзя',
+            room_not_found: 'Комната больше не существует',
+          };
+          setError(messages[data?.code] || data?.error || 'Не удалось войти в комнату');
           return;
         }
-        setJoinedRoom(roomId);
+        selectRoom(roomId);
+        setWaitingGameId(null);
         await fetchRooms();
       } catch {
         setError('Не удалось войти в комнату — сервер недоступен');
@@ -131,44 +164,95 @@ export default function LobbyPage() {
     [fetchRooms, nicknameInput]
   );
 
+  const leaveRoom = useCallback(async () => {
+    if (!joinedRoom) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(`${getServerOrigin()}/api/lobby/leave`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roomId: joinedRoom, playerId: playerId.current }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setError(data?.error || 'Не удалось покинуть комнату');
+        return;
+      }
+      selectRoom(null);
+      await fetchRooms();
+    } catch {
+      setError('Не удалось покинуть комнату — сервер недоступен');
+    } finally {
+      setBusy(false);
+    }
+  }, [fetchRooms, joinedRoom]);
+
   /**
    * Запуск: создаём игру в gameStore для всех игроков комнаты и переходим в неё.
    * Старого события start_game на сервере нет — игра начинается созданием.
    */
   const startGame = useCallback(
     async (room: LobbyRoom) => {
+      const roomWithOwner = room as LobbyRoomWithOwner;
+      if (room.status !== 'waiting') {
+        setError('Эта комната уже запущена');
+        return;
+      }
+      if (roomWithOwner.ownerId !== playerId.current) {
+        setError('Начать игру может только хозяин комнаты');
+        return;
+      }
+      if (!room.players.includes(playerId.current)) {
+        setError('Начать игру может только участник комнаты');
+        return;
+      }
       if (room.players.length < MIN_PLAYERS) {
         setError(`Нужно минимум ${MIN_PLAYERS} игрока в комнате. Сейчас: ${room.players.length}`);
         return;
       }
       setBusy(true);
+      setWaitingGameId(room.id);
       setError(null);
       try {
         const res = await fetch(`${getServerOrigin()}/api/game`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ players: room.players.map((id) => ({ id })) }),
+          body: JSON.stringify({ ruleset: 'playtest_mvp', players: room.players.map((id) => ({ id })) }),
         });
         if (!res.ok) {
-          setError('Не удалось создать игру на сервере');
+          const data = await res.json().catch(() => ({}));
+          setError(data?.message || 'Не удалось создать игру на сервере');
           return;
         }
         const game = (await res.json()) as CreateGameResponse;
-        // Отмечаем комнату как идущую — только для отображения в списке
-        await fetch(`${getServerOrigin()}/api/lobby/start`, {
+        const started = await fetch(`${getServerOrigin()}/api/lobby/start`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ roomId: room.id }),
-        }).catch(() => undefined);
-        setCreatedGameId(game.id);
-        navigate(`/room/${game.id}`);
+          body: JSON.stringify({ roomId: room.id, playerId: playerId.current, gameId: game.id }),
+        });
+        if (!started.ok) {
+          const data = await started.json().catch(() => ({}));
+          setError(data?.code === 'owner_required' ? 'Начать игру может только хозяин комнаты' : data?.error || 'Не удалось запустить комнату. Игра не открыта.');
+          await fetchRooms();
+          return;
+        }
+        const startedRoom = (await started.json()) as LobbyStartResponse;
+        if (!startedRoom.gameId) {
+          setError('Сервер не вернул идентификатор запущенной игры');
+          await fetchRooms();
+          return;
+        }
+        setCreatedGameId(startedRoom.gameId);
+        navigate(`/room/${startedRoom.gameId}`);
       } catch {
         setError('Не удалось начать игру — сервер недоступен');
       } finally {
+        setWaitingGameId(null);
         setBusy(false);
       }
     },
-    [navigate]
+    [fetchRooms, navigate]
   );
 
   const shareLink = createdGameId ? `${window.location.origin}/room/${createdGameId}` : '';
@@ -176,8 +260,8 @@ export default function LobbyPage() {
   /** Комната, в которую я вошёл на этом экране; она задаёт контент «За столом». */
   const myRoom = rooms.find((r) => r.id === joinedRoom) ?? null;
   const nicknames = getKnownNicknames();
-  /** Пустые места рисуем по факту maxPlayers, но не более 6 — как в макете. */
-  const seats = myRoom ? Math.min(Math.max(myRoom.maxPlayers, myRoom.players.length), 6) : 0;
+  /** Пустые места рисуем по фактической вместимости (до восьми). */
+  const seats = myRoom ? Math.min(Math.max(myRoom.maxPlayers, myRoom.players.length), MAX_PLAYERS) : 0;
 
   /** Цвета сцены по режиму темы: значения кадра 17:34903 или тёмный вариант Home. */
   const scene = {
@@ -234,8 +318,8 @@ export default function LobbyPage() {
         <Box
           sx={{
             position: 'relative',
-            margin: { xs: '12px 16px', md: '38px 52px' },
-            padding: { xs: '12px', md: '36px' },
+            margin: { xs: '12px 16px', md: '24px 36px' },
+            padding: { xs: '12px', md: '20px 24px' },
             borderRadius: `${homeMenu.feltRadius}px`,
             background: dark
               ? homeDark.feltBg
@@ -320,7 +404,7 @@ export default function LobbyPage() {
           </Box>
 
           {/* ── Заголовок комнаты (17:34918) ── */}
-          <Box sx={{ mt: '22px', display: 'flex', alignItems: 'flex-end', gap: 3, flexWrap: 'wrap' }}>
+          <Box sx={{ mt: { xs: '16px', md: '14px' }, display: 'flex', alignItems: 'flex-end', gap: 3, flexWrap: 'wrap' }}>
             <Box sx={{ minWidth: 0, flex: '1 1 320px' }}>
               <Typography sx={{ fontFamily: fonts.display, fontWeight: 700, fontSize: { xs: 34, md: 48 }, lineHeight: { xs: '44px', md: '60px' }, color: scene.ink }}>
                 Соберите компанию. Потеряйте доверие.
@@ -346,7 +430,13 @@ export default function LobbyPage() {
           </Box>
 
           {/* ── Две колонны: «За столом» (17:34923) и «Комнаты» + «Правила» (17:34951) ── */}
-          <Box sx={{ mt: '40px', display: 'flex', gap: { xs: 2, md: 8 }, flexWrap: 'wrap', alignItems: 'flex-start' }}>
+          <Box sx={{
+            mt: { xs: '24px', md: '20px' },
+            display: 'grid',
+            gridTemplateColumns: { xs: 'minmax(0, 1fr)', md: 'minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.2fr)' },
+            gap: { xs: 2, md: 4 },
+            alignItems: 'start',
+          }}>
             {/* Левая колонна: места игроков — только фактический состав */}
             <Box sx={{ flex: '1 1 340px', minWidth: 0 }}>
               <Box sx={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', flexWrap: 'wrap' }}>
@@ -354,7 +444,7 @@ export default function LobbyPage() {
                   За столом
                 </Typography>
                 <Typography sx={{ fontWeight: 800, fontSize: 18, lineHeight: '22.5px', color: scene.violet }}>
-                  {myRoom ? `${myRoom.players.length}/${myRoom.maxPlayers} игрока` : '—'}
+                {myRoom ? `${myRoom.players.length}/${myRoom.maxPlayers} игроков` : '—'}
                 </Typography>
               </Box>
               <Box sx={{ mt: '16px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
@@ -377,6 +467,29 @@ export default function LobbyPage() {
             </Box>
 
             {/* Правая колонна: список комнат (реальные действия) + честный блок правил */}
+
+
+              <Box sx={{ pt: '4px', flex: '0 0 auto' }}>
+                <Box sx={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                  <Typography sx={{ fontFamily: fonts.display, fontWeight: 700, fontSize: 32, lineHeight: '40px', color: scene.ink }}>
+                    Правила комнаты
+                  </Typography>
+                  <Typography sx={{ fontWeight: 500, fontSize: 13, lineHeight: '16.25px', color: scene.violet }}>
+                    Меняет хозяйка комнаты
+                  </Typography>
+                </Box>
+                <Alert
+                  severity="info"
+                  variant="outlined"
+                  data-testid="lobby-rules-unsupported"
+                  sx={{ mt: '16px', maxWidth: 560, borderRadius: '9px' }}
+                >
+                  Настройки партии (количество игроков, наборы карт, цель победы, лимит руки)
+                  появятся, когда сервер начнёт их хранить — сейчас lobby API их не поддерживает,
+                  поэтому показывать переключатели нельзя.
+                </Alert>
+              </Box>
+
             <Box sx={{ flex: '1.2 1 420px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: '24px' }}>
               <Box>
                 <Box sx={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', flexWrap: 'wrap' }}>
@@ -399,7 +512,20 @@ export default function LobbyPage() {
                     Создать комнату
                   </StoneButton>
                 </Box>
-                <Box sx={{ mt: '16px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+                <Box
+                  data-testid="lobby-room-list"
+                  sx={{
+                    mt: '12px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '12px',
+                    maxHeight: { xs: 248, md: 184 },
+                    overflowY: 'auto',
+                    overflowX: 'hidden',
+                    pr: 1,
+                    overscrollBehavior: 'contain',
+                  }}
+                >
                   {rooms.length === 0 ? (
                     <Typography sx={{ fontWeight: 500, fontSize: 16, lineHeight: '20px', color: scene.muted }}>
                       Комнат пока нет — создайте первую.
@@ -411,7 +537,7 @@ export default function LobbyPage() {
                         pal={pal}
                         room={r}
                         mePlayerId={playerId.current}
-                        busy={busy}
+                        busy={busy || waitingGameId === r.id || (r.players.includes(playerId.current) && r.ownerId !== playerId.current)}
                         minPlayers={MIN_PLAYERS}
                         bg={dark ? pal.surfaceAlt : '#f1e6f2'}
                         onJoin={(id) => void joinRoom(id)}
@@ -424,31 +550,12 @@ export default function LobbyPage() {
 
               {/* Блок «Правила комнаты» (17:34951): вёрстка заголовка из макета,
                   контента у lobby API нет — поэтому явная пометка вместо фальшивых настроек */}
-              <Box sx={{ pt: '4px' }}>
-                <Box sx={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', flexWrap: 'wrap' }}>
-                  <Typography sx={{ fontFamily: fonts.display, fontWeight: 700, fontSize: 32, lineHeight: '40px', color: scene.ink }}>
-                    Правила комнаты
-                  </Typography>
-                  <Typography sx={{ fontWeight: 500, fontSize: 13, lineHeight: '16.25px', color: scene.violet }}>
-                    Меняет хозяйка комнаты
-                  </Typography>
-                </Box>
-                <Alert
-                  severity="info"
-                  variant="outlined"
-                  data-testid="lobby-rules-unsupported"
-                  sx={{ mt: '16px', maxWidth: 560, borderRadius: '9px' }}
-                >
-                  Настройки партии (количество игроков, наборы карт, цель победы, лимит руки)
-                  появятся, когда сервер начнёт их хранить — сейчас lobby API их не поддерживает,
-                  поэтому показывать переключатели нельзя.
-                </Alert>
-              </Box>
+
             </Box>
           </Box>
 
           {/* ── Пригласить и подготовиться (17:35004): реальные данные и действия ── */}
-          <Box sx={{ mt: '36px', display: 'flex', alignItems: 'center', gap: 3, flexWrap: 'wrap' }}>
+          <Box sx={{ mt: { xs: '24px', md: '16px' }, display: 'flex', alignItems: 'center', gap: 3, flexWrap: 'wrap' }}>
             <Box sx={{ minWidth: 0 }}>
               <Typography sx={{ fontWeight: 800, fontSize: 14, lineHeight: '17.5px', letterSpacing: '0.02em', color: scene.violet }}>
                 ПРИГЛАСИТЬ ДРУЗЕЙ
@@ -481,22 +588,22 @@ export default function LobbyPage() {
               </Typography>
             )}
             {myRoom && (
-              <StoneButton variant="ghost" onClick={() => void joinRoom(myRoom.id)} disabled={busy}>
+              <StoneButton variant="ghost" onClick={() => void leaveRoom()} disabled={busy || myRoom.status !== 'waiting'}>
                 Покинуть
               </StoneButton>
             )}
             <StoneButton
               variant="primary"
               onClick={() => myRoom && void startGame(myRoom)}
-              disabled={busy || !myRoom || myRoom.players.length < MIN_PLAYERS}
-              hint={myRoom && myRoom.players.length < MIN_PLAYERS ? 'нужно от 2 игроков' : undefined}
+              disabled={busy || !myRoom || myRoom.ownerId !== playerId.current || !myRoom.players.includes(playerId.current) || myRoom.status !== 'waiting' || myRoom.players.length < MIN_PLAYERS}
+              hint={myRoom && myRoom.ownerId !== playerId.current ? 'начать может только хозяин' : myRoom && myRoom.players.length < MIN_PLAYERS ? 'нужно от 2 игроков' : undefined}
             >
-              Начать игру
+              {waitingGameId === myRoom?.id ? 'Запускаем…' : myRoom?.status === 'in_progress' ? 'Игра началась' : 'Начать игру'}
             </StoneButton>
           </Box>
 
           {/* ── Футер сцены (17:35018): слева девиз, справа измеренный RTT ── */}
-          <Box sx={{ mt: '28px', display: 'flex', justifyContent: 'space-between', gap: 2, flexWrap: 'wrap' }}>
+          <Box sx={{ mt: { xs: '20px', md: '14px' }, display: 'flex', justifyContent: 'space-between', gap: 2, flexWrap: 'wrap' }}>
             <Typography sx={{ fontWeight: 500, fontSize: 13, lineHeight: '16.25px', color: scene.muted }}>
               Собери семерых. Предай остальных.
             </Typography>

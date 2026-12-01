@@ -82,8 +82,8 @@ function RoomCardBase({ pal, room, mePlayerId, busy, minPlayers, bg, onJoin, onS
       <StoneButton
         variant="stone"
         onClick={() => onStart(room)}
-        disabled={busy || !canStart}
-        hint={canStart ? undefined : `нужно от ${minPlayers}`}
+        disabled={busy || !isMember || !canStart}
+        hint={!isMember ? 'сначала войдите в комнату' : canStart ? undefined : `нужно от ${minPlayers}`}
       >
         Начать игру
       </StoneButton>

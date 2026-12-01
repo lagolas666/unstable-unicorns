@@ -11,11 +11,13 @@
 import request from 'supertest';
 import express from 'express';
 import gameRouter from '../src/routes/game';
+import testHelpersRouter from '../src/routes/testHelpers';
 import { checkWin } from '../src/gameService';
 
 const app = express();
 app.use(express.json());
 app.use('/api/game', gameRouter);
+app.use('/api/game', testHelpersRouter);
 
 const THRESHOLD = 7; // 2 игрока -> WIN_UNICORNS_BASE
 

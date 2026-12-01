@@ -70,6 +70,26 @@ describe('continuation stack helpers', () => {
     expect(JSON.parse(JSON.stringify(envelope))).toEqual({ version: 1, frames: stack.frames });
     expect(restored).toEqual(stack);
   });
+
+  test('round-trips draw-only resume cursors and JSON-safe caller aggregates in the existing V1 envelope', () => {
+    const stack = {
+      version: 1 as const,
+      frames: [
+        { ...root, cursor: 1 },
+        { ...child, cursor: 1, succeeded: true, resumed: true, continuePlay: true },
+        { kind: 'action' as const, actorId: 'p1', sourceId: 'card-1', actionIndex: 0, cursor: 1,
+          previousSucceeded: true, anySucceeded: true, resumeState: { targetIds: ['target-1'], selectedPlayer: 'p2' } },
+        { kind: 'draw' as const, actorId: 'p1', cursor: 0, remaining: 1, sourceId: 'card-1', effectIndex: 0,
+          actionIndex: 0, recipientIds: ['p1'], recipientIndex: 0, drawIndex: 0, targetPlayer: 'self',
+          previousSucceeded: true, anySucceeded: false, official: false, via: 'effect' },
+      ],
+    };
+
+    const envelope = toEnvelope(stack);
+    expect(envelope.version).toBe(1);
+    expect(Object.keys(envelope).sort()).toEqual(['frames', 'version']);
+    expect(parseEnvelope(JSON.stringify(envelope))).toEqual(stack);
+  });
 });
 
 describe('continuation envelope validation', () => {

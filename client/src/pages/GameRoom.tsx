@@ -9,7 +9,7 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { Alert, Button, Dialog, DialogActions, DialogContent, DialogTitle, List, ListItem, Typography } from '@mui/material';
+import { Alert, Box, Button, Chip, Dialog, DialogActions, DialogContent, DialogTitle, List, ListItem, Stack, Typography } from '@mui/material';
 import NeighModal from '../components/NeighModal';
 import AwaitChoiceModal from '../components/AwaitChoiceModal';
 import TableBackdrop from '../components/TableBackdrop';
@@ -31,8 +31,8 @@ import { cardsCount } from '../utils/plural';
 /** Размер сцены в координатах макета. */
 const STAGE_W = tableLayout.width;
 const STAGE_H = tableLayout.height;
-/** Порог победы из макета: 7 единорогов в конюшне. */
-const WIN_UNICORNS = 7;
+/** MVP rule: 7 unicorns for 2-5 players, 6 for 6-8 players. */
+const winTargetFor = (playerCount: number) => (playerCount >= 6 ? 6 : 7);
 /** Лимит руки из макета. */
 const HAND_LIMIT = 7;
 
@@ -395,6 +395,15 @@ export default function GameRoom() {
     }
   }, [game]);
 
+  const onConfirmOptionalEffect = useCallback(async (confirm: boolean) => {
+    setReactBusy(true);
+    try {
+      await game.resolvePending(confirm ? { confirm: true } : undefined);
+    } finally {
+      setReactBusy(false);
+    }
+  }, [game]);
+
   // Выбор карты защитником (await_choice): отправляем resolve_pending с cardId
   const onPickAwaitChoice = useCallback(
     async (cardId: string) => {
@@ -414,6 +423,7 @@ export default function GameRoom() {
   // Сервер принимает draw_card только в фазе begin_turn до первого добора (иначе WRONG_PHASE),
   // поэтому кнопку гасим заранее, а не показываем ошибку после клика.
   const canDraw = isMyTurn && view?.phase === 'begin_turn' && !view?.hasDrawn;
+  const canPlay = game.connected && isMyTurn && view?.phase === 'action' && !reactionOpen && !view?.winnerId && (me?.action_points ?? 0) > 0;
   // Открытое окно реакции блокирует завершение хода: подпись объясняет причину
   const reactionOpen = game.pending != null;
   const canEnd = game.connected && isMyTurn && !reactionOpen;
@@ -428,6 +438,7 @@ export default function GameRoom() {
   const cards = game.state?.cards ?? {};
   const me = statePlayers.find((p) => p.id === playerId);
   const foes = statePlayers.filter((p) => p.id !== playerId).slice(0, 3);
+  const winTarget = winTargetFor(statePlayers.length);
   const hand = view?.myHand ?? [];
   const myStable = me?.stable ?? [];
   const myUnicorns = myStable.filter((id) => isUnicornType(cards[id]?.type));
@@ -490,6 +501,96 @@ export default function GameRoom() {
       : reactionOpen
         ? 'Сначала разрешите реакции'
         : 'Завершить ход';
+
+  const playHint = !game.connected
+    ? 'Нет связи с сервером'
+    : !isMyTurn
+      ? `Сейчас ходит ${view ? nickOf(view.currentPlayerId) : 'соперник'}`
+      : reactionOpen
+        ? 'Сначала дождитесь завершения окна эффекта'
+        : view?.phase !== 'action'
+          ? 'Разыграть карту можно после обязательного добора'
+          : (me?.action_points ?? 0) <= 0
+            ? 'Очки действий закончились'
+            : 'Разыграть карту';
+
+  // На телефоне масштабирование кадра 1920×1080 делало подписи и действия нечитаемыми.
+  // Для узких контейнеров показываем ту же серверную модель в обычной вертикальной раскладке.
+  if (scale < 0.6 && view) {
+    return (
+      <Box sx={{ maxWidth: 760, mx: 'auto', pb: 3, color: pal.text }}>
+        <Stack spacing={1.5}>
+          {error && <Alert severity={reactionsUnavailable ? 'info' : 'error'} onClose={game.clearError}>{describeSocketError(error.code, error.message)}</Alert>}
+          {actionMessage && !error && <Alert severity="warning" onClose={() => setActionMessage(null)}>{actionMessage}</Alert>}
+          {!game.connected && <Alert severity="warning">Нет соединения. Игра не принимает действия, подключаемся снова…</Alert>}
+          <Box sx={{ p: 2, borderRadius: 2, bgcolor: pal.surfaceAlt, color: pal.text }}>
+            <Typography variant="h5" sx={{ fontFamily: fonts.display, fontWeight: 800 }}>Игровой стол</Typography>
+            <Typography variant="body2">{statePlayers.length} игрока · до {winTarget} единорогов · игра {roomId}</Typography>
+            <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap sx={{ mt: 1 }}>
+              <Chip label={view.winnerId ? `Победитель: ${nickOf(view.winnerId)}` : isMyTurn ? `Ваш ход · ${PHASE_LABELS[view.phase]}` : `Ходит ${nickOf(view.currentPlayerId)}`} color={isMyTurn ? 'primary' : 'default'} />
+              <Chip label={`Колода ${view.deckCount}`} variant="outlined" />
+              <Chip label={`Сброс ${view.discardCount}`} variant="outlined" />
+              <Chip label={`Ясли ${game.state?.nursery?.length ?? 0}`} variant="outlined" />
+            </Stack>
+            <Typography sx={{ mt: 1 }} aria-live="polite">{memoText}</Typography>
+          </Box>
+          <Box sx={{ p: 2, borderRadius: 2, bgcolor: pal.surfaceAlt }}>
+            <Typography variant="h6">Игроки</Typography>
+            <Stack spacing={1} sx={{ mt: 1 }}>
+              {statePlayers.map((p) => {
+                const count = p.stable.filter((id) => isUnicornType(cards[id]?.type)).length;
+                return <Box key={p.id} sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, p: 1, borderRadius: 1, bgcolor: p.id === view.currentPlayerId ? 'action.selected' : 'background.paper', border: p.id === playerId ? 2 : 1, borderColor: p.id === playerId ? 'primary.main' : 'divider' }}>
+                  <Box sx={{ minWidth: 0 }}><Typography fontWeight={800}>{nickOf(p.id)}{p.id === playerId ? ' · Вы' : ''}{p.id === view.currentPlayerId ? ' · Ходит' : ''}</Typography><Typography variant="body2">Единороги {count}/{winTarget} · карт в руке {p.id === playerId ? p.hand.length : 'скрыто'}</Typography></Box>
+                  <Typography variant="body2" sx={{ textAlign: 'right' }}>{p.stable.map((id) => cards[id]?.name || id).join(', ') || 'Стойло пусто'}</Typography>
+                </Box>;
+              })}
+            </Stack>
+          </Box>
+          <Box sx={{ p: 2, borderRadius: 2, bgcolor: pal.surfaceAlt }}>
+            <Typography variant="h6">Действия</Typography>
+            <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap sx={{ mt: 1 }}>
+              <Button variant="contained" disabled={!canDraw} title={drawHint} onClick={() => void onDraw()}>Взять карту</Button>
+              <Button variant="outlined" disabled={!canEnd} title={endHint} onClick={() => void onEndTurn()}>Закончить ход</Button>
+            </Stack>
+            <Typography variant="body2" sx={{ mt: 1 }}>Разыграть карту: {playHint}</Typography>
+          </Box>
+          <Box sx={{ p: 2, borderRadius: 2, bgcolor: pal.surfaceAlt }}>
+            <Typography variant="h6">Ваша рука · {hand.length}/{HAND_LIMIT}</Typography>
+            {hand.length === 0 ? <Typography sx={{ mt: 1 }}>Карт в руке нет.</Typography> : <Stack spacing={1} sx={{ mt: 1 }}>
+              {hand.map((id) => <Button key={id} fullWidth variant="outlined" disabled={!canPlay} onClick={() => void onPlayCard(id)} sx={{ justifyContent: 'space-between', minHeight: 52, textAlign: 'left' }}>
+                <span>{cards[id]?.name || id}</span><Chip size="small" label={cards[id]?.type || 'Карта'} />
+              </Button>)}
+            </Stack>}
+          </Box>
+          <Box sx={{ p: 2, borderRadius: 2, bgcolor: pal.surfaceAlt }}>
+            <Typography variant="h6">Моё стойло · {myUnicorns.length}/{winTarget}</Typography>
+            <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap sx={{ mt: 1 }}>
+              {myStable.map((id) => <Chip key={id} label={cards[id]?.name || id} />)}
+              {game.state?.nursery?.length ? <Chip variant="outlined" label={`Ясли · ${game.state.nursery.length}`} /> : null}
+              {myStable.length === 0 && <Typography>Стойло пусто.</Typography>}
+            </Stack>
+          </Box>
+          <Button component={Link} to="/lobby" variant="text">← В лобби</Button>
+        </Stack>
+        {game.pending?.kind === 'trigger_effect' && game.pending.optional === true && game.pending.actorId === playerId && (
+          <Dialog open onClose={() => {}} disableEscapeKeyDown fullWidth maxWidth="xs">
+            <DialogTitle>Ответьте на эффект</DialogTitle>
+            <DialogContent><Typography>Соперник запускает необязательный эффект. Подтвердите выполнение или отклоните его.</Typography>{reactError && <Alert severity="error" sx={{ mt: 1 }}>{reactError}</Alert>}</DialogContent>
+            <DialogActions><Button disabled={reactBusy} onClick={() => void onConfirmOptionalEffect(false)}>Отклонить</Button><Button disabled={reactBusy} variant="contained" onClick={() => void onConfirmOptionalEffect(true)}>Подтвердить эффект</Button></DialogActions>
+          </Dialog>
+        )}
+        <Dialog open={targetPick !== null} onClose={onCancelTarget} maxWidth="xs" fullWidth>
+          <DialogTitle>Выберите игрока-цель</DialogTitle><DialogContent dividers>
+            {targetPick && <Typography variant="body2" gutterBottom>Карта: {view.cardName(targetPick.cardId)}</Typography>}
+            {targetError && <Alert severity="error" sx={{ mb: 1 }}>{targetError}</Alert>}
+            <List>{statePlayers.map((p) => <ListItem key={p.id} disablePadding><Button fullWidth variant="outlined" disabled={targetBusy} onClick={() => void onPickTarget(p.id)}>{nickOf(p.id)}{p.id === playerId ? ' (вы)' : ''}</Button></ListItem>)}</List>
+          </DialogContent><DialogActions><Button onClick={onCancelTarget} disabled={targetBusy}>Отмена</Button></DialogActions>
+        </Dialog>
+        <AwaitChoiceModal pending={game.pending} mePlayerId={playerId} state={game.state} nicknames={nicknames} error={reactError} busy={reactBusy} onPick={(id) => void onPickAwaitChoice(id)} />
+        <NeighModal pending={game.pending?.kind === 'await_choice' ? null : game.pending} mePlayerId={playerId} state={game.state} nicknames={nicknames} error={reactError} busy={reactBusy} onReact={(kind, extra) => void onReact(kind, extra)} onSkip={() => void onSkipReaction()} />
+      </Box>
+    );
+  }
 
   return (
     <div>
@@ -559,7 +660,7 @@ export default function GameRoom() {
                   textTransform: 'uppercase',
                 }}
               >
-                {statePlayers.length || '—'} игрока · до {WIN_UNICORNS} единорогов · комната {roomId}
+                {statePlayers.length || '—'} игрока · до {winTarget} единорогов · комната {roomId}
               </div>
             </div>
             <StatBlock label="Ход" value={view ? nickOf(view.currentPlayerId) : '—'} accent={isMyTurn ? pal.accent : undefined} />
@@ -638,7 +739,7 @@ export default function GameRoom() {
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
                   <span style={{ fontFamily: fonts.display, fontWeight: 700, fontSize: 22 }}>{nickOf(p.id)}</span>
                   <span style={{ color: pal.accent, fontWeight: 900 }}>
-                    {foeUnicorns}/{WIN_UNICORNS}
+                    {foeUnicorns}/{winTarget}
                   </span>
                 </div>
                 {/* Единороги соперника веером; не-единороги — плашки цветом эффекта, полная карта по ховеру */}
@@ -812,6 +913,18 @@ export default function GameRoom() {
             </div>
           </div>
 
+          {/* Дополнительные места вне трёх крупных слотов макета (игроки 5–8). */}
+          {statePlayers.filter((p) => p.id !== playerId).slice(3).map((p, index) => {
+            const count = p.stable.filter((id) => isUnicornType(cards[id]?.type)).length;
+            return (
+              <div key={p.id} style={at(80 + index * 440, 310, 420, 82, { borderRadius: 12, padding: 10, boxSizing: 'border-box', background: pal.surfaceAlt, color: pal.onFelt, border: `1px solid ${p.id === view?.currentPlayerId ? pal.accent : pal.border}` })}>
+                <div style={{ fontWeight: 800, fontSize: typeScale.bodyLg }}>{nickOf(p.id)}{p.id === view?.currentPlayerId ? ' · ХОДИТ' : ''}</div>
+                <div style={{ fontSize: typeScale.small }}>Единороги {count}/{winTarget} · рука {p.id === playerId ? p.hand.length : 'скрыто'}</div>
+                <div style={{ fontSize: typeScale.small, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' }}>{p.stable.map((id) => cards[id]?.name || id).join(', ') || 'Стойло пусто'}</div>
+              </div>
+            );
+          })}
+
           {/* Своя зона: конюшня и подпись игрока */}
           <div
             style={at(86, 681, 185, 176, {
@@ -823,10 +936,10 @@ export default function GameRoom() {
               {nickOf(playerId)}
             </div>
             <div style={{ color: pal.accent, fontWeight: 900, marginTop: 4 }}>
-              ◆ {myUnicorns.length}/{WIN_UNICORNS}
+              ◆ {myUnicorns.length}/{winTarget}
             </div>
             <div style={{ color: pal.onFeltMuted, fontSize: typeScale.body }}>
-              Ещё {Math.max(WIN_UNICORNS - myUnicorns.length, 0)} до победы
+              Ещё {Math.max(winTarget - myUnicorns.length, 0)} до победы
             </div>
             {isMyTurn && (
               <div style={{ color: pal.accent, fontWeight: 800, fontSize: typeScale.body, marginTop: 4 }}>
@@ -901,6 +1014,7 @@ export default function GameRoom() {
           {/* Счётчик руки и веер */}
           <div style={at(963, 681, 600, 22)}>
             <ZoneLabel title={`Ваша рука: ${handN}/${HAND_LIMIT}`} />
+            {!canPlay && <div style={{ color: pal.onFeltMuted, fontSize: typeScale.small }}>{playHint}</div>}
           </div>
           <div style={at(951, 709, 633, 270)}>
             {hand.length === 0 && (
@@ -920,7 +1034,7 @@ export default function GameRoom() {
                   name={cards[id]?.name || id}
                   width={cardSizes.hand.width}
                   height={cardSizes.hand.height}
-                  onClick={() => void onPlayCard(id)}
+                  onClick={canPlay ? () => void onPlayCard(id) : undefined}
                   onHover={(h) => setHoverId(h ? id : null)}
                   style={{
                     position: 'absolute',
@@ -966,7 +1080,7 @@ export default function GameRoom() {
               onClick={() => void onEndTurn()}
               title={endHint}
             >
-              {reactionOpen && isMyTurn ? 'Завершить ход (ждём реакции)' : 'Завершить ход'}
+              {reactionOpen && isMyTurn ? 'Ожидание ответа…' : 'Завершить ход'}
             </StoneButton>
           </div>
 
@@ -988,6 +1102,14 @@ export default function GameRoom() {
           )}
         </div>
       </div>
+
+      {game.pending?.kind === 'trigger_effect' && game.pending.optional === true && game.pending.actorId === playerId && (
+        <Dialog open onClose={() => {}} disableEscapeKeyDown fullWidth maxWidth="xs">
+          <DialogTitle>Ответьте на эффект</DialogTitle>
+          <DialogContent><Typography>Подтвердите выполнение необязательного эффекта или отклоните его.</Typography>{reactError && <Alert severity="error" sx={{ mt: 1 }}>{reactError}</Alert>}</DialogContent>
+          <DialogActions><Button disabled={reactBusy} onClick={() => void onConfirmOptionalEffect(false)}>Отклонить</Button><Button disabled={reactBusy} variant="contained" onClick={() => void onConfirmOptionalEffect(true)}>Подтвердить эффект</Button></DialogActions>
+        </Dialog>
+      )}
 
       {/* Окно выбора игрока-цели: для downgrade и как страховка по отказу сервера */}
       <Dialog open={targetPick !== null} onClose={onCancelTarget} maxWidth="xs" fullWidth>

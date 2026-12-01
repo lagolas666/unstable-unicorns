@@ -238,3 +238,17 @@ export const effectColors = {
 } as const;
 
 export type EffectKind = keyof typeof effectColors;
+
+// ─── Экран «Радужная · Лобби» ────────────────────────────────────────────────
+// Источник — файл Figma UNICORNS (4BCjokaKin9wiZYFIBhlUo), frame 17:34903.
+// Значения сняты REST-экспортом 17.11.2026; сцена переиспользует homeMenu/homeDark.
+// Сцена свёрстана потоком (shell сужает 1920 до ~1596), поэтому здесь только
+// те величины кадра, которых нет в palette/homeMenu.
+export const lobby = {
+  /** Строка места игрока 732×92 r12: фон 17:34927 (граница — atlasLilac) */
+  seatBg: '#f1e6f2',
+  /** Внутренние отступы слоёв сцены: борт → кромка → сукно (шаг кадра 14–15px) */
+  boardInset: 8,
+  inlayInset: 22,
+  feltInset: 36,
+} as const;

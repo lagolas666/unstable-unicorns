@@ -22,6 +22,7 @@
 import express from 'express';
 import request from 'supertest';
 import gameRouter from '../src/routes/game';
+import testHelpersRouter from '../src/routes/testHelpers';
 import { games } from '../src/gameStore';
 import { registerSocketHandlers } from '../src/socket/handlers';
 
@@ -103,6 +104,7 @@ class FakeSocket {
 const app = express();
 app.use(express.json());
 app.use('/api/game', gameRouter);
+app.use('/api/game', testHelpersRouter);
 const io = new FakeIo();
 (app as any).set('io', io);
 

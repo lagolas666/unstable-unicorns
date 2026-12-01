@@ -25,6 +25,8 @@ import Cards from './pages/Cards';
 import Playtest from './pages/Playtest';
 import Lobby from './pages/Lobby';
 import GameRoom from './pages/GameRoom';
+import GuestOnboarding from './components/GuestOnboarding';
+import { getNickname, getPlayerId, hasNickname, rememberNickname, setNickname } from './utils/identity';
 import './styles/animations.css';
 import { useThemeMode } from './hooks/useThemeMode';
 import { fonts } from './theme/tokens';
@@ -45,6 +47,19 @@ export default function App() {
   const [open, setOpen] = React.useState(!isSm);
   const { mode, setMode } = useThemeMode();
   const location = useLocation();
+  const [guestNameSaved, setGuestNameSaved] = React.useState(() => hasNickname());
+
+  const handleGuestContinue = React.useCallback((name: string) => {
+    const normalizedName = name.trim();
+    if (!normalizedName) return;
+    setNickname(normalizedName);
+    rememberNickname(getPlayerId(), normalizedName);
+    setGuestNameSaved(true);
+  }, []);
+
+  if (!guestNameSaved) {
+    return <GuestOnboarding initialName={hasNickname() ? getNickname() : ''} onContinue={handleGuestContinue} />;
+  }
 
   /** Навигационная ссылка бокового меню */
   const NavLink = React.memo(function NavLink(props: { to: string; icon: React.ReactNode; text: string }) {

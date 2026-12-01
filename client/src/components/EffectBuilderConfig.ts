@@ -726,3 +726,44 @@ export const KIND_BUILDERS: Record<ActionKind, KindMeta> = {
     build: () => ({ kind: 'copy_effects' } as any),
   },
 };
+
+// ===== Условное отображение контролов формы действия (UI админки) =====
+
+/** Ключи метадаты KindMeta.fields, у которых есть контролы в визуальном редакторе админки. */
+export type UiFieldFlag =
+  | 'srcZone'
+  | 'dstZone'
+  | 'fromZone'
+  | 'toZone'
+  | 'scope'
+  | 'groupFilter'
+  | 'quantity'
+  | 'allowSelf'
+  | 'optional'
+  | 'requirePrev';
+
+/**
+ * Безопасно достаёт метадату полей формы для kind.
+ * Возвращает null, если для kind нет билдера — тогда UI показывает все контролы (прежнее поведение).
+ */
+export function uiFieldsForKind(kind: string): KindMeta['fields'] | null {
+  const meta = (KIND_BUILDERS as unknown as Record<string, KindMeta | undefined>)[kind];
+  if (!meta) return null;
+  return meta.fields ?? {};
+}
+
+/**
+ * Видим ли контрол field для выбранного kind.
+ * Контрол показывается только если метадата явно включает флаг;
+ * для unsupported kind метадаты нет — все контролы видимы (fallback).
+ */
+export function uiFieldVisible(kind: string, field: UiFieldFlag): boolean {
+  const fields = uiFieldsForKind(kind);
+  if (!fields) return true;
+  return fields[field] === true;
+}
+
+/** Есть ли хотя бы один видимый контрол из набора — чтобы не рендерить пустой ряд формы. */
+export function anyFieldVisible(kind: string, fields: readonly UiFieldFlag[]): boolean {
+  return fields.some((f) => uiFieldVisible(kind, f));
+}

@@ -12,8 +12,12 @@
 import express from 'express';
 import request from 'supertest';
 import gameRouter from '../src/routes/game';
+import testHelpersRouter from '../src/routes/testHelpers';
 import { games } from '../src/gameStore';
 import { registerSocketHandlers } from '../src/socket/handlers';
+import * as executor from '../src/engine/executor';
+import * as fs from 'fs';
+import * as path from 'path';
 
 // --- фейковый socket.io (как в socketAckExtra.test.ts) ----------------------
 
@@ -79,6 +83,7 @@ class FakeSocket {
 const app = express();
 app.use(express.json());
 app.use('/api/game', gameRouter);
+app.use('/api/game', testHelpersRouter);
 const io = new FakeIo();
 (app as any).set('io', io);
 
@@ -91,6 +96,10 @@ const DOWNGRADE = 'c_down_1';
 const POISON = 'unicorn_poison_spell';
 const SWAP = 'dirty_deal_spell';
 const VICTIM = 'u_victim_1';
+const CATALOG_PATH = path.join(__dirname, '..', 'data', 'catalog.v2.json');
+const rawCatalog = JSON.parse(fs.readFileSync(CATALOG_PATH, 'utf8'));
+const CATALOG: any[] = Array.isArray(rawCatalog) ? rawCatalog : rawCatalog.cards || rawCatalog.data || [];
+const CATALOG_BY_ID = new Map<string, any>(CATALOG.map((card) => [String(card.id), card]));
 
 const POISON_CARD = {
   id: POISON,
@@ -200,6 +209,181 @@ describe('REST POST /api/game/:id/play', () => {
     expect(Array.isArray(res.body.players)).toBe(true);
     expect(res.body.players[0].stable).toContain(BASIC);
     expect(res.body.turn.phase).toBe('action');
+  });
+
+  it('rollback: /turnStart → /turnStart/activate → resolvePendingNow rolls back real turn_start_effect mutations', async () => {
+    const sourceId = 'archangel_unicorn_ultimate';
+    const source = CATALOG_BY_ID.get(sourceId);
+    expect(source).toBeDefined();
+    const turnStartEffectIdx = source.effects.findIndex((effect: any) => effect.trigger === 'on_turn_start' && effect.optional === true);
+    expect(turnStartEffectIdx).toBeGreaterThanOrEqual(0);
+    const gameId = await seedGame({
+      p1: { stable: [sourceId] },
+      cards: {
+        [sourceId]: JSON.parse(JSON.stringify(source)),
+        h1: basicUnicorn('h1'),
+        z1: basicUnicorn('z1'),
+      },
+      turn: { currentPlayerId: 'p1', phase: 'begin_turn', has_drawn: false },
+    });
+
+    const started = await request(app).post(`/api/game/${gameId}/turnStart`).send({});
+    expect(started.status).toBe(200);
+    expect(started.body.pending).toMatchObject({ kind: 'prompt', actorId: 'p1' });
+    const activated = await request(app)
+      .post(`/api/game/${gameId}/turnStart/activate`)
+      .send({ sourceCardId: sourceId, effectIdx: turnStartEffectIdx });
+    expect(activated.status).toBe(200);
+    expect(activated.body.pending).toMatchObject({ kind: 'turn_start_effect', actorId: 'p1', sourceCardId: sourceId, effectIdx: turnStartEffectIdx });
+
+    const live = games.get(gameId)!;
+    const before = {
+      state: structuredClone(live.state),
+      pending: structuredClone(live.pending),
+      logs: structuredClone(live.logs),
+      revision: live.revision,
+      pendingTimeout: live.pendingTimeout,
+    };
+    const resolutionPublications: string[] = [];
+    const originalTo = io.to.bind(io);
+    const roomSpy = jest.spyOn(io, 'to').mockImplementation((room: string) => {
+      const target = originalTo(room);
+      return {
+        emit: (event: string, payload: any) => {
+          if (room === `game:${gameId}`) resolutionPublications.push(event);
+          target.emit(event, payload);
+        },
+      };
+    });
+    const originalResolveEffect = executor.resolveEffect;
+    let realDrawObserved = false;
+    const resolveSpy = jest.spyOn(executor, 'resolveEffect').mockImplementation(async (ctx, actor, cardId, effect) => {
+      const result = await originalResolveEffect(ctx, actor, cardId, effect);
+      realDrawObserved = ctx.state.players.find(player => player.id === actor.id)!.hand.length === before.state.players[0].hand.length + 1;
+      if (realDrawObserved) throw new Error('injected failure after catalog turn_start_effect draw');
+      return result;
+    });
+    const consoleError = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    try {
+      const resolved = await request(app)
+        .post(`/api/game/${gameId}/resolvePending`)
+        .send({ byPlayerId: 'p1' });
+
+      expect(realDrawObserved).toBe(true);
+      expect(resolved.status).toBe(500);
+      expect(games.get(gameId)).toBe(live);
+      expect(live.state).toEqual(before.state);
+      expect(live.pending).toEqual(before.pending);
+      expect(live.logs).toEqual(before.logs);
+      expect(live.revision).toBe(before.revision);
+      expect(live.pendingTimeout).toBe(before.pendingTimeout);
+      expect(resolutionPublications).toEqual([]);
+      expect(consoleError).toHaveBeenCalled();
+    } finally {
+      roomSpy.mockRestore();
+      resolveSpy.mockRestore();
+      consoleError.mockRestore();
+    }
+  });
+
+  it('commit: /turnStart → /turnStart/activate → resolvePendingNow commits catalog turn_start_effect draw and publishes once', async () => {
+    const sourceId = 'archangel_unicorn_ultimate';
+    const source = CATALOG_BY_ID.get(sourceId);
+    expect(source).toBeDefined();
+    const turnStartEffectIdx = source.effects.findIndex((effect: any) => effect.trigger === 'on_turn_start' && effect.optional === true);
+    expect(turnStartEffectIdx).toBeGreaterThanOrEqual(0);
+    const gameId = await seedGame({
+      p1: { stable: [sourceId] },
+      cards: {
+        [sourceId]: JSON.parse(JSON.stringify(source)),
+        h1: basicUnicorn('h1'),
+        z1: basicUnicorn('z1'),
+      },
+      turn: { currentPlayerId: 'p1', phase: 'begin_turn', has_drawn: false },
+    });
+
+    const started = await request(app).post(`/api/game/${gameId}/turnStart`).send({});
+    expect(started.status).toBe(200);
+    expect(started.body.pending).toMatchObject({ kind: 'prompt', actorId: 'p1' });
+    const activated = await request(app)
+      .post(`/api/game/${gameId}/turnStart/activate`)
+      .send({ sourceCardId: sourceId, effectIdx: turnStartEffectIdx });
+    expect(activated.status).toBe(200);
+    expect(activated.body.pending).toMatchObject({ kind: 'turn_start_effect', actorId: 'p1', sourceCardId: sourceId, effectIdx: turnStartEffectIdx });
+
+    const live = games.get(gameId)!;
+    const before = {
+      state: structuredClone(live.state),
+      pending: structuredClone(live.pending),
+      logs: structuredClone(live.logs),
+      revision: live.revision,
+    };
+    const resolutionPublications: Array<{ room: string; event: string; payload: any }> = [];
+    const originalTo = io.to.bind(io);
+    const roomSpy = jest.spyOn(io, 'to').mockImplementation((room: string) => {
+      const target = originalTo(room);
+      return {
+        emit: (event: string, payload: any) => {
+          if (room === `game:${gameId}`) resolutionPublications.push({ room, event, payload: structuredClone(payload) });
+          target.emit(event, payload);
+        },
+      };
+    });
+
+    let drawObservedBeforeCommit: any = null;
+    const originalResolveEffect = executor.resolveEffect;
+    const resolveSpy = jest.spyOn(executor, 'resolveEffect').mockImplementationOnce(async (ctx, actor, cardId, effect) => {
+      const result = await originalResolveEffect(ctx, actor, cardId, effect);
+      const workingP1 = ctx.state.players.find((candidate: any) => candidate.id === 'p1')!;
+      drawObservedBeforeCommit = {
+        workingHand: workingP1.hand,
+        workingDeck: ctx.state.deck,
+        sameLiveEntry: games.get(gameId) === live,
+        liveEqualsBefore: JSON.stringify(live.state) === JSON.stringify(before.state),
+        samePending: JSON.stringify(live.pending) === JSON.stringify(before.pending),
+        revisionUnchanged: live.revision === before.revision,
+        publications: structuredClone(resolutionPublications),
+      };
+      return result;
+    });
+
+    try {
+      const resolved = await request(app)
+        .post(`/api/game/${gameId}/resolvePending`)
+        .send({ byPlayerId: 'p1' });
+
+      expect(drawObservedBeforeCommit).toMatchObject({
+        workingHand: [...before.state.players[0].hand, 'z2'],
+        workingDeck: ['z1'],
+        sameLiveEntry: true,
+        liveEqualsBefore: true,
+        samePending: true,
+        revisionUnchanged: true,
+        publications: [],
+      });
+      expect(resolved.status).toBe(200);
+      expect(resolved.body.pending).toBeUndefined();
+      expect(resolved.body.players.find((candidate: any) => candidate.id === 'p1').hand).toEqual([...before.state.players[0].hand, 'z2']);
+      expect(resolved.body.deck).toEqual(['z1']);
+      const committed = games.get(gameId)!;
+      expect(committed).not.toBe(live);
+      expect(committed.state).toEqual(resolved.body);
+      const committedP1 = committed.state.players.find((candidate: any) => candidate.id === 'p1')!;
+      expect(committedP1.hand).toEqual([...before.state.players[0].hand, 'z2']);
+      expect(committed.state.deck).toEqual(['z1']);
+      expect(committed.pending).toBeNull();
+      expect(committed.revision).toBe((before.revision ?? 0) + 1);
+
+      expect(resolutionPublications.map(({ event }) => event)).toEqual(['state_update', 'pending_update', 'logs_update']);
+      expect(resolutionPublications.every(({ room }) => room === `game:${gameId}`)).toBe(true);
+      expect(resolutionPublications[0].payload).toEqual(committed.state);
+      expect(resolutionPublications[1].payload).toBeNull();
+      expect(resolutionPublications[2].payload).toEqual(committed.logs.slice(-100));
+    } finally {
+      roomSpy.mockRestore();
+      resolveSpy.mockRestore();
+    }
   });
 
   it('карта не в руке → 400 с code и message', async () => {

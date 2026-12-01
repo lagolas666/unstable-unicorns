@@ -1,5 +1,9 @@
 import React, { useMemo } from 'react';
 import { Box, Tooltip } from '@mui/material';
+import {
+  AutoAwesome, Block, Delete, DeleteSweep, FastForward, Flag, OpenWith,
+  PanToolAlt, PersonSearch, RemoveCircleOutline, Shield, Shuffle, Style, SwapHoriz,
+} from '@mui/icons-material';
 import type { Action, Effect } from '../../../shared/src/types';
 
 /**
@@ -11,6 +15,9 @@ import type { Action, Effect } from '../../../shared/src/types';
  *   action   — объект действия { kind, quantity, ... }
  *   trigger  — триггер (показывается в тултипе)
  *   theme    — 'rainbow' | 'dark'
+ *
+ * Иконки: небольшой семантический glyph слева по категории group из CHIP_DESIGNS
+ * (подбор по смыслу группы; пиксельная сверка с Figma не выполнялась — REST 429).
  */
 
 export type ChipTheme = 'rainbow' | 'dark';
@@ -88,6 +95,28 @@ export const CHIP_DESIGNS: Record<string, ChipDesign> = {
   immediate:          { label: 'Мгновенно',      description: 'Срабатывает сразу.',                    group: 'special' },
 };
 
+// ===== Семантические иконки по группам действий =====
+
+type IconComponent = typeof Style;
+
+/** Иконка выбирается по категории `group` из CHIP_DESIGNS (не по имени карты/действия). */
+const GROUP_ICONS: Record<string, IconComponent> = {
+  draw:     Style,               // «Взять N»
+  discard:  DeleteSweep,         // «Сбросить N»
+  destroy:  Delete,              // «Уничтожить N»
+  move:     OpenWith,            // «Переместить» / «Вернуть в руку»
+  steal:    PanToolAlt,          // «Украсть N»
+  swap:     SwapHoriz,           // «Обменять»
+  target:   PersonSearch,        // «Выбрать игрока»
+  deck:     Shuffle,             // работа с колодой
+  cancel:   Block,               // «Отменить» / реакции
+  immunity: Shield,              // «Защита» / иммунитет
+  phase:    FastForward,         // пропуск фаз / доп. действия
+  limit:    RemoveCircleOutline, // лимиты и запреты
+  flag:     Flag,                // флаги / изменение правил
+  special:  AutoAwesome,         // особые действия (и fallback)
+};
+
 // ===== Хелперы =====
 
 function getQuantity(action: Action): number | null {
@@ -125,6 +154,7 @@ export default function EffectChip({ action, trigger, theme = 'rainbow' }: Effec
   const kind = action?.kind;
   const fallback: ChipDesign = { label: kind || '?', description: '', group: 'special' };
   const design = CHIP_DESIGNS[kind] || fallback;
+  const GroupIcon = GROUP_ICONS[design.group]; // undefined для неизвестной группы — чип остаётся текстовым
   const qty = getQuantity(action);
   const labelTmpl = design.label;
   const { labelPart, showQty } = splitLabel(labelTmpl, qty);
@@ -156,6 +186,7 @@ export default function EffectChip({ action, trigger, theme = 'rainbow' }: Effec
         boxSizing: 'border-box',
       }}
     >
+      {GroupIcon && <GroupIcon sx={{ fontSize: 12, mr: '3px', flexShrink: 0, color: textColor }} />}
       <Box component="span" sx={{ color: textColor }}>{labelPart}</Box>
       {showQty && <Box component="span" sx={{ color: qtyColor, ml: '1px' }}>{qty}</Box>}
     </Box>

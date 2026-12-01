@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useState } from 'react';
+﻿import React, { useEffect, useMemo, useState } from 'react';
 import { Container, Typography, Box, Button, TextField, Paper, Stack, MenuItem, Divider, IconButton, Switch, FormControlLabel, Dialog, DialogTitle, DialogContent, DialogActions, Pagination, InputAdornment, Alert, CircularProgress } from '@mui/material';
 import PetsIcon from '@mui/icons-material/Pets';
 import ChildCareIcon from '@mui/icons-material/ChildCare';
@@ -14,7 +14,8 @@ import { api, serverOrigin } from '../api';
 import CardTemplate from '../components/CardTemplate';
 import { AdminShell } from '../components/admin/AdminShell';
 import { CARD_TYPE_LABELS, cardTypeColor } from '../constants/cardTypeColors';
-import { KIND_BUILDERS, type BuilderFields } from '../components/EffectBuilderConfig';
+import { KIND_BUILDERS, uiFieldVisible, anyFieldVisible, type BuilderFields, type KindMeta } from '../components/EffectBuilderConfig';
+import { EffectChipsPanel } from '../components/EffectChip';
 
 
 // Допустимые форматы для POST /api/upload
@@ -25,6 +26,17 @@ const resolveServerImage = (url: string) => {
   if (!url) return '';
   if (/^(https?:)?\/\//i.test(url) || url.startsWith('data:')) return url;
   return `${serverOrigin}${url.startsWith('/') ? '' : '/'}${url}`;
+};
+
+// ---- Словарь эффектов (GET /api/cards/vocabulary) ----
+// Принятый контракт этапа словаря: read-only endpoint из каталога (catalog.v2.json), без обращения к БД.
+type CardVocabulary = { kinds: string[]; triggers: string[] };
+
+// MUI Popover измеряет высоту paper: при больших словарях (42 действия) меню выше вьюпорта,
+// и MUI пишет console.error «popover is too tall» (часть списка уходит за экран).
+// Ограничиваем высоту меню: список целиком виден и прокручивается внутри.
+const DSL_MENU_PROPS = {
+  PaperProps: { sx: { maxHeight: 320 } },
 };
 
 export default function Admin() {
@@ -201,6 +213,73 @@ export default function Admin() {
   const [actScope, setActScope] = useState<'self' | 'opponent' | 'any_player' | 'all_players'>('self');
   const [actAllowSelf, setActAllowSelf] = useState<boolean>(true);
   const [actGroupFilter, setActGroupFilter] = useState<'any' | 'unicorn' | 'upgrade' | 'downgrade' | 'instant' | 'magic'>('any');
+
+  // ---- Словарь эффектов из GET /api/cards/vocabulary (каталог, без БД) ----
+  // Загружается один раз при монтировании; при ошибке или пустом ответе используется
+  // прежний захардкоженный набор, поэтому редактор остаётся работоспособным без бэкенда.
+  const [vocab, setVocab] = useState<CardVocabulary | null>(null);
+  const [vocabError, setVocabError] = useState<string>('');
+
+  useEffect(() => {
+    let cancelled = false;
+    api.get<CardVocabulary>('/cards/vocabulary')
+      .then(res => {
+        if (cancelled) return;
+        const kinds = Array.isArray(res.data?.kinds)
+          ? res.data.kinds.filter((k): k is string => typeof k === 'string' && k.length > 0)
+          : [];
+        const triggers = Array.isArray(res.data?.triggers)
+          ? res.data.triggers.filter((t): t is string => typeof t === 'string' && t.length > 0)
+          : [];
+        setVocab({
+          kinds: kinds.length ? kinds : Object.keys(KIND_BUILDERS),
+          triggers: triggers.length
+            ? triggers
+            : (['immediate','on_play','on_enter_stable','on_turn_start','on_turn_end','while_in_stable','when_other_plays','on_discard','on_destroy','on_sacrifice','after_resolve'] as Trigger[]),
+        });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setVocabError('Не удалось загрузить словарь эффектов с сервера — показаны базовые значения.');
+        setVocab({
+          kinds: Object.keys(KIND_BUILDERS),
+          triggers: ['immediate','on_play','on_enter_stable','on_turn_start','on_turn_end','while_in_stable','when_other_plays','on_discard','on_destroy','on_sacrifice','after_resolve'] as Trigger[],
+        });
+      });
+    return () => { cancelled = true; };
+  }, []);
+
+  // Опции селекта действий: значения из словаря + текущие выбранные (чтобы неизвестное
+  // словарю значение уже существующей карты не пропадало из списка и не затиралось)
+  const kindOptions = useMemo<string[]>(() => {
+    const base: string[] = vocab?.kinds?.length ? vocab.kinds : Object.keys(KIND_BUILDERS);
+    return Array.from(new Set<string>([...base, actKind as string, meActKind as string]));
+  }, [vocab, actKind, meActKind]);
+
+  // Опции селекта триггеров: значения из словаря + текущие выбранные
+  const triggerOptions = useMemo<string[]>(() => {
+    const base: string[] = vocab?.triggers?.length
+      ? vocab.triggers
+      : ['immediate','on_play','on_enter_stable','on_turn_start','on_turn_end','while_in_stable','when_other_plays','on_discard','on_destroy','on_sacrifice','after_resolve'];
+    return Array.from(new Set<string>([...base, currentGroupTrigger as string, meCurrentGroupTrigger as string]));
+  }, [vocab, currentGroupTrigger, meCurrentGroupTrigger]);
+
+  // Русская метка триггера: известная из таблицы, иначе читаемый fallback по значению
+  const triggerLabel = (t: string): string =>
+    (TRIGGER_LABELS as unknown as Record<string, string>)[t] || t.replace(/_/g, ' ');
+
+  // Русская метка действия: таблица редактора → метка билдера → читаемый fallback
+  const kindLabel = (k: string): string => {
+    const byTable = (ACTION_LABELS as unknown as Record<string, string>)[k];
+    if (byTable) return byTable;
+    const meta = (KIND_BUILDERS as unknown as Record<string, KindMeta | undefined>)[k];
+    return meta?.label || k.replace(/_/g, ' ');
+  };
+
+  // Для kind без билдера корректный action построить нельзя: действие не добавляется,
+  // а кнопка «Добавить действие в группу» блокируется (disabled={...} в обоих редакторах).
+  const isKindSupported = (k: string): boolean =>
+    Boolean((KIND_BUILDERS as unknown as Record<string, unknown>)[k]);
 
   // Требования к розыгрышу: набор стоимостей пожертвовать карты из своего стойла
   type SacrificeCost = { qty: number; group: 'any' | 'unicorn' | 'upgrade' | 'downgrade' | 'instant' | 'magic' };
@@ -1042,53 +1121,85 @@ export default function Admin() {
 
             {visualMode && (
               <Stack spacing={2}>
+                {vocabError && (
+                  <Alert severity="warning">
+                    {vocabError}
+                  </Alert>
+                )}
                 <Stack direction="row" spacing={2} flexWrap="wrap">
-                  <TextField select label="Триггер" value={currentGroupTrigger} onChange={e => setCurrentGroupTrigger(e.target.value as Trigger)} sx={{ minWidth: 220 }}>
-                    {(['immediate','on_play','on_enter_stable','on_turn_start','on_turn_end','while_in_stable','when_other_plays','on_discard','on_destroy','on_sacrifice','after_resolve'] as Trigger[]).map(t => (
-                      <MenuItem key={t} value={t}>{TRIGGER_LABELS[t]}</MenuItem>
+                  <TextField select label="Триггер" value={currentGroupTrigger} onChange={e => setCurrentGroupTrigger(e.target.value as Trigger)} SelectProps={{ MenuProps: DSL_MENU_PROPS }} sx={{ minWidth: 220 }}>
+                    {triggerOptions.map(t => (
+                      <MenuItem key={t} value={t}>{triggerLabel(t)}</MenuItem>
                     ))}
                   </TextField>
                 </Stack>
                 <Divider textAlign="left">Добавить действие</Divider>
                 <Stack direction="row" spacing={2} flexWrap="wrap">
-                  <TextField select label="Действие" value={actKind} onChange={e => setActKind(e.target.value as any)} sx={{ minWidth: 200 }}>
-                    {(['add','move','transfer','return','steal','give','discard','destroy','sacrifice','search','reveal','shuffle_deck','swap'] as Action['kind'][]).map(k => (
-                      <MenuItem key={k as string} value={k as string}>{ACTION_LABELS[k]}</MenuItem>
+                  <TextField select label="Действие" value={actKind} onChange={e => setActKind(e.target.value as any)} SelectProps={{ MenuProps: DSL_MENU_PROPS }} sx={{ minWidth: 200 }}>
+                    {kindOptions.map(k => (
+                      <MenuItem key={k} value={k}>{kindLabel(k)}</MenuItem>
                     ))}
                   </TextField>
+                  {uiFieldVisible(actKind, 'quantity') && (
                   <TextField type="number" label="Количество" value={actQuantity} onChange={e => setActQuantity(Number(e.target.value))} sx={{ width: 140 }} />
+                  )}
+                  {uiFieldVisible(actKind, 'optional') && (
                   <FormControlLabel control={<Switch checked={actOptional} onChange={(_, v) => setActOptional(v)} />} label="Опционально" />
+                  )}
+                  {uiFieldVisible(actKind, 'requirePrev') && (
                   <FormControlLabel control={<Switch checked={actRequirePrev} onChange={(_, v) => setActRequirePrev(v)} />} label="После успеха" />
+                  )}
                 </Stack>
+                {anyFieldVisible(actKind, ['srcZone', 'dstZone', 'fromZone', 'toZone', 'scope', 'allowSelf', 'groupFilter']) && (
                 <Stack direction="row" spacing={2} flexWrap="wrap">
+                  {uiFieldVisible(actKind, 'srcZone') && (
                   <TextField select label="Источник" value={actSrcZone} onChange={e => setActSrcZone(e.target.value as any)} sx={{ width: 160 }}>
                     {(['hand','deck','discard','stable'] as const).map(z => (<MenuItem key={z} value={z}>{ZONE_LABELS[z]}</MenuItem>))}
                   </TextField>
+                  )}
+                  {uiFieldVisible(actKind, 'dstZone') && (
                   <TextField select label="Назначение" value={actDstZone} onChange={e => setActDstZone(e.target.value as any)} sx={{ width: 160 }}>
                     {(['hand','deck','discard','stable'] as const).map(z => (<MenuItem key={z} value={z}>{ZONE_LABELS[z]}</MenuItem>))}
                   </TextField>
+                  )}
+                  {uiFieldVisible(actKind, 'fromZone') && (
                   <TextField select label="Из зоны" value={actFromZone} onChange={e => setActFromZone(e.target.value as any)} sx={{ width: 160 }}>
                     {(['hand','deck','discard','stable'] as const).map(z => (<MenuItem key={z} value={z}>{ZONE_LABELS[z]}</MenuItem>))}
                   </TextField>
+                  )}
+                  {uiFieldVisible(actKind, 'toZone') && (
                   <TextField select label="В зону" value={actToZone} onChange={e => setActToZone(e.target.value as any)} sx={{ width: 160 }}>
                     {(['hand','deck','discard','stable'] as const).map(z => (<MenuItem key={z} value={z}>{ZONE_LABELS[z]}</MenuItem>))}
                   </TextField>
+                  )}
+                  {uiFieldVisible(actKind, 'scope') && (
                   <TextField select label="Область" value={actScope} onChange={e => setActScope(e.target.value as any)} sx={{ width: 180 }}>
                     {(['self','opponent','any_player','all_players'] as const).map(s => (<MenuItem key={s} value={s}>{SCOPE_LABELS[s]}</MenuItem>))}
                   </TextField>
+                  )}
+                  {uiFieldVisible(actKind, 'allowSelf') && (
                   <FormControlLabel control={<Switch checked={actAllowSelf} onChange={(_, v) => setActAllowSelf(v)} />} label="Разрешить себя" />
+                  )}
+                  {uiFieldVisible(actKind, 'groupFilter') && (
                   <TextField select label="Тип карты" value={actGroupFilter} onChange={e => setActGroupFilter(e.target.value as any)} sx={{ width: 200 }}>
                     {(['any','unicorn','upgrade','downgrade','instant','magic'] as const).map(g => (<MenuItem key={g} value={g}>{GROUP_LABELS[g]}</MenuItem>))}
                   </TextField>
+                  )}
                 </Stack>
+                )}
                 <Stack direction="row" spacing={1}>
-                  <Button variant="outlined" onClick={addActionToCurrentGroup}>Добавить действие в группу</Button>
+                  <Button variant="outlined" onClick={addActionToCurrentGroup} disabled={!isKindSupported(actKind)}>Добавить действие в группу</Button>
                   <Button variant="contained" onClick={() => {
                     if (!currentGroupActions.length) return;
                     setDslEffects(prev => [...prev, { trigger: currentGroupTrigger, actions: currentGroupActions } as any]);
                     resetCurrentGroup();
                   }}>Добавить группу эффектов</Button>
                 </Stack>
+                {!isKindSupported(actKind) && (
+                  <Alert severity="info" variant="outlined">
+                    Для действия «{kindLabel(actKind as string)}» пока нет конструктора: выбрать его можно, но добавить в группу нельзя. Уже настроенные эффекты карты сохраняются без изменений.
+                  </Alert>
+                )}
                 {!!currentGroupActions.length && (
                   <Typography variant="body2" color="text.secondary">Текущая группа: {currentGroupActions.length} действий</Typography>
                 )}
@@ -1100,6 +1211,7 @@ export default function Admin() {
                         <Stack direction="row" spacing={1} alignItems="center" justifyContent="space-between">
                           <Box sx={{ flex: 1 }}>
                             <Typography variant="body2" component="div" dangerouslySetInnerHTML={{ __html: dslEffectToText(ef).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>') }} />
+                            <EffectChipsPanel effects={[ef]} />
                           </Box>
                           <Button size="small" color="error" onClick={() => setDslEffects(prev => prev.filter((_, idx) => idx !== i))}>Удалить</Button>
                         </Stack>
@@ -1312,7 +1424,10 @@ export default function Admin() {
               {dslEffects.map((e, idx) => (
                 <Paper key={`dsl-${idx}`} sx={{ p: 1.5 }} variant="outlined">
                   <Stack direction="row" alignItems="center" spacing={1} justifyContent="space-between">
-                    <Typography variant="body2">{dslEffectToText(e)}</Typography>
+                    <Box sx={{ flex: 1, minWidth: 0 }}>
+                      <Typography variant="body2">{dslEffectToText(e)}</Typography>
+                      <EffectChipsPanel effects={[e]} />
+                    </Box>
                     <IconButton size="small" onClick={() => setDslEffects(prev => prev.filter((_, i) => i !== idx))}>✕</IconButton>
                   </Stack>
                 </Paper>
@@ -1584,53 +1699,85 @@ export default function Admin() {
 
             {meVisualMode && (
               <Stack spacing={2}>
+                {vocabError && (
+                  <Alert severity="warning">
+                    {vocabError}
+                  </Alert>
+                )}
                 <Stack direction="row" spacing={2} flexWrap="wrap">
-                  <TextField select label="Триггер" value={meCurrentGroupTrigger} onChange={e => setMeCurrentGroupTrigger(e.target.value as Trigger)} sx={{ minWidth: 220 }}>
-                    {(['immediate','on_play','on_enter_stable','on_turn_start','on_turn_end','while_in_stable','when_other_plays','on_discard','on_destroy','on_sacrifice','after_resolve'] as Trigger[]).map(t => (
-                      <MenuItem key={t} value={t}>{TRIGGER_LABELS[t]}</MenuItem>
+                  <TextField select label="Триггер" value={meCurrentGroupTrigger} onChange={e => setMeCurrentGroupTrigger(e.target.value as Trigger)} SelectProps={{ MenuProps: DSL_MENU_PROPS }} sx={{ minWidth: 220 }}>
+                    {triggerOptions.map(t => (
+                      <MenuItem key={t} value={t}>{triggerLabel(t)}</MenuItem>
                     ))}
                   </TextField>
                 </Stack>
                 <Divider textAlign="left">Добавить действие</Divider>
                 <Stack direction="row" spacing={2} flexWrap="wrap">
-                  <TextField select label="Действие" value={meActKind} onChange={e => setMeActKind(e.target.value as any)} sx={{ minWidth: 200 }}>
-                    {(['add','move','transfer','return','steal','give','discard','destroy','sacrifice','search','reveal','shuffle_deck','swap'] as Action['kind'][]).map(k => (
-                      <MenuItem key={k as string} value={k as string}>{ACTION_LABELS[k]}</MenuItem>
+                  <TextField select label="Действие" value={meActKind} onChange={e => setMeActKind(e.target.value as any)} SelectProps={{ MenuProps: DSL_MENU_PROPS }} sx={{ minWidth: 200 }}>
+                    {kindOptions.map(k => (
+                      <MenuItem key={k} value={k}>{kindLabel(k)}</MenuItem>
                     ))}
                   </TextField>
+                  {uiFieldVisible(meActKind, 'quantity') && (
                   <TextField type="number" label="Количество" value={meActQuantity} onChange={e => setMeActQuantity(Number(e.target.value))} sx={{ width: 140 }} />
+                  )}
+                  {uiFieldVisible(meActKind, 'optional') && (
                   <FormControlLabel control={<Switch checked={meActOptional} onChange={(_, v) => setMeActOptional(v)} />} label="Опционально" />
+                  )}
+                  {uiFieldVisible(meActKind, 'requirePrev') && (
                   <FormControlLabel control={<Switch checked={meActRequirePrev} onChange={(_, v) => setMeActRequirePrev(v)} />} label="После успеха" />
+                  )}
                 </Stack>
+                {anyFieldVisible(meActKind, ['srcZone', 'dstZone', 'fromZone', 'toZone', 'scope', 'allowSelf', 'groupFilter']) && (
                 <Stack direction="row" spacing={2} flexWrap="wrap">
+                  {uiFieldVisible(meActKind, 'srcZone') && (
                   <TextField select label="Источник" value={meActSrcZone} onChange={e => setMeActSrcZone(e.target.value as any)} sx={{ width: 160 }}>
                     {(['hand','deck','discard','stable'] as const).map(z => (<MenuItem key={z} value={z}>{ZONE_LABELS[z]}</MenuItem>))}
                   </TextField>
+                  )}
+                  {uiFieldVisible(meActKind, 'dstZone') && (
                   <TextField select label="Назначение" value={meActDstZone} onChange={e => setMeActDstZone(e.target.value as any)} sx={{ width: 160 }}>
                     {(['hand','deck','discard','stable'] as const).map(z => (<MenuItem key={z} value={z}>{ZONE_LABELS[z]}</MenuItem>))}
                   </TextField>
+                  )}
+                  {uiFieldVisible(meActKind, 'fromZone') && (
                   <TextField select label="Из зоны" value={meActFromZone} onChange={e => setMeActFromZone(e.target.value as any)} sx={{ width: 160 }}>
                     {(['hand','deck','discard','stable'] as const).map(z => (<MenuItem key={z} value={z}>{ZONE_LABELS[z]}</MenuItem>))}
                   </TextField>
+                  )}
+                  {uiFieldVisible(meActKind, 'toZone') && (
                   <TextField select label="В зону" value={meActToZone} onChange={e => setMeActToZone(e.target.value as any)} sx={{ width: 160 }}>
                     {(['hand','deck','discard','stable'] as const).map(z => (<MenuItem key={z} value={z}>{ZONE_LABELS[z]}</MenuItem>))}
                   </TextField>
+                  )}
+                  {uiFieldVisible(meActKind, 'scope') && (
                   <TextField select label="Область" value={meActScope} onChange={e => setMeActScope(e.target.value as any)} sx={{ width: 180 }}>
                     {(['self','opponent','any_player','all_players'] as const).map(s => (<MenuItem key={s} value={s}>{SCOPE_LABELS[s]}</MenuItem>))}
                   </TextField>
+                  )}
+                  {uiFieldVisible(meActKind, 'allowSelf') && (
                   <FormControlLabel control={<Switch checked={meActAllowSelf} onChange={(_, v) => setMeActAllowSelf(v)} />} label="Разрешить себя" />
+                  )}
+                  {uiFieldVisible(meActKind, 'groupFilter') && (
                   <TextField select label="Фильтр группы" value={meActGroupFilter} onChange={e => setMeActGroupFilter(e.target.value as any)} sx={{ width: 200 }}>
                     {(['any','unicorn','upgrade','downgrade','instant','magic'] as const).map(g => (<MenuItem key={g} value={g}>{GROUP_LABELS[g]}</MenuItem>))}
                   </TextField>
+                  )}
                 </Stack>
+                )}
                 <Stack direction="row" spacing={1}>
-                  <Button variant="outlined" onClick={meAddActionToCurrentGroup}>Добавить действие в группу</Button>
+                  <Button variant="outlined" onClick={meAddActionToCurrentGroup} disabled={!isKindSupported(meActKind)}>Добавить действие в группу</Button>
                   <Button variant="contained" onClick={() => {
                     if (!meCurrentGroupActions.length) return;
                     setMeDslEffects(prev => [...prev, { trigger: meCurrentGroupTrigger, actions: meCurrentGroupActions } as any]);
                     meResetCurrentGroup();
                   }}>Добавить группу эффектов</Button>
                 </Stack>
+                {!isKindSupported(meActKind) && (
+                  <Alert severity="info" variant="outlined">
+                    Для действия «{kindLabel(meActKind as string)}» пока нет конструктора: выбрать его можно, но добавить в группу нельзя. Уже настроенные эффекты карты сохраняются без изменений.
+                  </Alert>
+                )}
                 {!!meCurrentGroupActions.length && (
                   <Typography variant="body2" color="text.secondary">Текущая группа: {meCurrentGroupActions.length} действий</Typography>
                 )}
@@ -1642,6 +1789,7 @@ export default function Admin() {
                         <Stack direction="row" spacing={1} alignItems="center" justifyContent="space-between">
                           <Box sx={{ flex: 1 }}>
                             <Typography variant="body2" component="div" dangerouslySetInnerHTML={{ __html: dslEffectToText(ef).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>') }} />
+                            <EffectChipsPanel effects={[ef]} />
                           </Box>
                           <Button size="small" color="error" onClick={() => setMeDslEffects(prev => prev.filter((_, idx) => idx !== i))}>Удалить</Button>
                         </Stack>

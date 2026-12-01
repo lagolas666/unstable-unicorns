@@ -4,7 +4,7 @@
 // поэтому чужие ходы проверяются на уровне сервиса: роут /play подставляет
 // state.turn.currentPlayerId и чужой playerId в теле запроса игнорирует.
 
-import { games } from '../src/gameStore';
+import { deleteGame, games } from '../src/gameStore';
 import { playCard, endTurn, checkWin } from '../src/gameService';
 import { countUnicornsForWin } from '../src/engine/leader';
 import { EventBus } from '../src/engine/events';
@@ -270,23 +270,27 @@ describe('Service contract: endTurn', () => {
     const id = entryOf(state);
     const entry = games.get(id)!;
 
-    const res = await endTurn(id);
-    // Рулинг BUG-01: отказа «Hand limit exceeded» больше нет — открывается окно выбора.
-    expect(res.ok).toBe(true);
-    if (!res.ok) throw new Error(JSON.stringify(res));
-    const pending = res.pending as any;
-    expect(pending).toBeTruthy();
-    expect(pending.kind).toBe('await_choice');
-    expect(pending.purpose).toBe('hand_limit');
-    expect(pending.chooserId).toBe('p1');
-    expect(pending.remaining).toBe(1);
-    const stored: any = entry.pending;
-    expect(stored).toBeTruthy();
-    expect(stored.purpose).toBe('hand_limit');
-    // До выбора ход остаётся у актора, рука не тронута, сброс пуст.
-    expect(entry.state.turn.currentPlayerId).toBe('p1');
-    expect(entry.state.players[0].hand).toHaveLength(8);
-    expect(entry.state.players[0].discard).toHaveLength(0);
+    try {
+      const res = await endTurn(id);
+      // Рулинг BUG-01: отказа «Hand limit exceeded» больше нет — открывается окно выбора.
+      expect(res.ok).toBe(true);
+      if (!res.ok) throw new Error(JSON.stringify(res));
+      const pending = res.pending as any;
+      expect(pending).toBeTruthy();
+      expect(pending.kind).toBe('await_choice');
+      expect(pending.purpose).toBe('hand_limit');
+      expect(pending.chooserId).toBe('p1');
+      expect(pending.remaining).toBe(1);
+      const stored: any = entry.pending;
+      expect(stored).toBeTruthy();
+      expect(stored.purpose).toBe('hand_limit');
+      // До выбора ход остаётся у актора, рука не тронута, сброс пуст.
+      expect(entry.state.turn.currentPlayerId).toBe('p1');
+      expect(entry.state.players[0].hand).toHaveLength(8);
+      expect(entry.state.players[0].discard).toHaveLength(0);
+    } finally {
+      deleteGame(id);
+    }
   });
 
   it('E4: ровно 7 карт в руке — ход завершается (граница лимита)', async () => {

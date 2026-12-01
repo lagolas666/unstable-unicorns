@@ -18,21 +18,25 @@
 import express from 'express';
 import request from 'supertest';
 import gameRouter from '../src/routes/game';
+import testHelpersRouter from '../src/routes/testHelpers';
 import { games } from '../src/gameStore';
 import { registerSocketHandlers } from '../src/socket/handlers';
+import * as executor from '../src/engine/executor';
+import { resolvePendingNow } from '../src/gameService';
 
 // --- фейковый socket.io -----------------------------------------------------
 
 class FakeIo {
   public connectionHandler: ((socket: FakeSocket) => void) | null = null;
+  public emitted: Array<{ room: string; event: string; payload: any }> = [];
 
   on(event: string, handler: (socket: FakeSocket) => void) {
     if (event === 'connection') this.connectionHandler = handler;
     return this;
   }
 
-  to(_room: string) {
-    return { emit: (_event: string, _payload: any) => undefined };
+  to(room: string) {
+    return { emit: (event: string, payload: any) => this.emitted.push({ room, event, payload }) };
   }
 
   connect(socket: FakeSocket): FakeSocket {
@@ -99,6 +103,7 @@ class FakeSocket {
 const app = express();
 app.use(express.json());
 app.use('/api/game', gameRouter);
+app.use('/api/game', testHelpersRouter);
 const io = new FakeIo();
 (app as any).set('io', io);
 
@@ -158,6 +163,7 @@ function snapshot(gameId: string) {
 
 beforeEach(() => {
   games.clear();
+  io.emitted = [];
 });
 
 afterEach(() => {
@@ -243,5 +249,88 @@ describe('resolve_pending: актор закрывает своё окно', () 
     expect(games.get(gameId)!.pending).toBeNull();
     const p1 = games.get(gameId)!.state.players[0];
     expect(p1.stable).toContain(PLAYED);
+  });
+
+  it('REST resolve делает deferred draw в working copy и публикует только committed revision', async () => {
+    const gameId = await seedOpenWindow();
+    const entry = games.get(gameId)!;
+    entry.state.turn.phase = 'begin_turn' as any;
+    entry.state.turn.has_drawn = false;
+    entry.state.deck!.push('drawn-card');
+    entry.pending = {
+      kind: 'trigger_effect', trigger: 'when_destroyed', actorId: 'p1',
+      sourceCardId: PLAYED, effectIdx: 0,
+    } as any;
+    (entry as any).deferredDraw = { playerId: 'p1', via: 'rest', canceled: false };
+    const startingRevision = entry.revision ?? 0;
+
+    const res = await request(app).post(`/api/game/${gameId}/resolvePending`).send({});
+
+    expect(res.status).toBe(200);
+    const committed = games.get(gameId)!;
+    expect(committed.revision).toBe(startingRevision + 1);
+    expect(committed.state.players[0].hand).toContain('drawn-card');
+    expect((committed as any).deferredDraw).toBeUndefined();
+    const publishedState = io.emitted.find(event => event.event === 'state_update')?.payload;
+    expect(publishedState).toBe(committed.state);
+    expect(io.emitted.length).toBeGreaterThan(0);
+  });
+
+  it('socket resolve делает deferred draw в working copy и публикует только committed revision', async () => {
+    registerSocketHandlers(io as any);
+    const gameId = await seedOpenWindow();
+    const entry = games.get(gameId)!;
+    entry.state.turn.phase = 'begin_turn' as any;
+    entry.state.turn.has_drawn = false;
+    entry.state.deck!.push('drawn-card');
+    entry.pending = {
+      kind: 'trigger_effect', trigger: 'when_destroyed', actorId: 'p1',
+      sourceCardId: PLAYED, effectIdx: 0,
+    } as any;
+    (entry as any).deferredDraw = { playerId: 'p1', via: 'socket', canceled: false };
+    const startingRevision = entry.revision ?? 0;
+
+    const ack = await makeSocket('s-deferred').trigger('resolve_pending', { gameId, playerId: 'p1' });
+
+    expect(ack.ok).toBe(true);
+    const committed = games.get(gameId)!;
+    expect(committed.revision).toBe(startingRevision + 1);
+    expect(committed.state.players[0].hand).toContain('drawn-card');
+    expect((committed as any).deferredDraw).toBeUndefined();
+    const publishedState = io.emitted.find(event => event.event === 'state_update')?.payload;
+    expect(publishedState).toBe(committed.state);
+    expect(io.emitted.length).toBeGreaterThan(0);
+  });
+});
+
+
+// A.2a rollback contract: mutations made by a resolver must remain isolated until commit.
+describe('resolvePendingNow transaction rollback', () => {
+  it('REST resolve откатывает transaction.entry, если resolver мутирует и бросает', async () => {
+    const gameId = await seedOpenWindow();
+    const entry = games.get(gameId)!;
+    entry.pending = {
+      kind: 'trigger_effect', trigger: 'when_destroyed', actorId: 'p1',
+      sourceCardId: PLAYED, effectIdx: 0,
+    } as any;
+    (entry.state.cards as any)[PLAYED].effects = [{ trigger: 'when_destroyed', actions: [] }];
+    const before = snapshot(gameId);
+    const beforeRevision = entry.revision ?? 0;
+    const resolver = jest.spyOn(executor, 'resolveEffect').mockImplementationOnce(async (ctx: any) => {
+      ctx.state.players[0].hand.push('resolver-mutation');
+      ctx.logs.push({ t: Date.now(), type: 'debug', details: { event: 'before_resolver_throw' } });
+      throw new Error('resolver failed after mutation');
+    });
+
+    try {
+      const result = await resolvePendingNow(gameId, {}, io as any);
+
+      expect(result.http).toBe(500);
+      expect(snapshot(gameId)).toEqual(before);
+      expect(games.get(gameId)!.revision ?? 0).toBe(beforeRevision);
+      expect(io.emitted).toEqual([]);
+    } finally {
+      resolver.mockRestore();
+    }
   });
 });

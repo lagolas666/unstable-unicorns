@@ -29,6 +29,8 @@ type GameState = {
   nursery?: string[];
   /** Победитель партии; проставляет сервис при победе. */
   winnerId?: string;
+  ruleset?: 'playtest_mvp' | 'full_catalog';
+  flow?: { stage: string; activePlayerId: string | null; operationId: number; step: number | null; resolvedOperationIds: number[] };
 };
 
 type LogEntry = { t: number; type: 'draw' | 'play' | 'end' | 'react'; playerId: string; details?: any };
@@ -68,10 +70,10 @@ export default function Playtest() {
     setError('');
     try {
       const seed = seedTop.split(',').map(s => s.trim()).filter(Boolean);
-      const pc = Math.max(2, Math.min(12, Number(playerCount) || 2));
+      const pc = Math.max(2, Math.min(8, Number(playerCount) || 2));
       const players: any[] = Array.from({ length: pc }, (_, i) => ({ id: `P${i + 1}` }));
       if (seed.length) (players[0] as any).seedTop = seed;
-      const body: any = { players };
+      const body: any = { players, ruleset: 'playtest_mvp' };
       const res = await api.post('/game', body);
       setGameId(res.data.id);
       setState(res.data.state);
@@ -178,7 +180,7 @@ export default function Playtest() {
     if (targetPick.kind === 'downgrade') {
       if (!selectedPlayerId) { setError('Выберите игрока-цель'); return; }
       try {
-        const res = await api.post(`/game/${gameId}/play`, { cardId, targetPlayerId: selectedPlayerId });
+        const res = await api.post(`/game/${gameId}/play`, { cardId, playerId: viewerId, targetPlayerId: selectedPlayerId });
         setState(res.data);
         try { const lr = await api.get(`/game/${gameId}/logs`); setLogs(lr.data); } catch {}
         setTargetPick(null);
@@ -477,7 +479,7 @@ export default function Playtest() {
     if (!gameId) return;
     setError('');
     try {
-      const res = await api.post(`/game/${gameId}/draw`, { qty, mode });
+      const res = await api.post(`/game/${gameId}/draw`, { qty, mode, playerId: viewerId });
       setState(res.data);
       try { const lr = await api.get(`/game/${gameId}/logs`); setLogs(lr.data); } catch {}
     } catch (e: any) {
@@ -525,7 +527,7 @@ export default function Playtest() {
     if (!gameId) return;
     setError('');
     try {
-      const res = await api.post(`/game/${gameId}/play`, { cardId });
+      const res = await api.post(`/game/${gameId}/play`, { cardId, playerId: viewerId });
       setState(res.data);
       try { const lr = await api.get(`/game/${gameId}/logs`); setLogs(lr.data); } catch {}
     } catch (e: any) {
@@ -564,7 +566,7 @@ export default function Playtest() {
     if (!gameId) return;
     setError('');
     try {
-      const res = await api.post(`/game/${gameId}/endTurn`);
+      const res = await api.post(`/game/${gameId}/endTurn`, { playerId: viewerId });
       // BUG-01: при руке больше лимита сервер отвечает { pending, state } — без этой развилки
       // в state попадал объект окна, и доска пропадала.
       if (res.data && res.data.state) {
@@ -778,8 +780,8 @@ export default function Playtest() {
       <Stack direction="row" spacing={2} sx={{ mb: 2 }} alignItems="center" flexWrap="wrap">
         <Button variant="contained" color="secondary" onClick={createGame}>Создать игру</Button>
         <TextField size="small" label="seedTop (через запятую)" value={seedTop} onChange={e => setSeedTop(e.target.value)} sx={{ minWidth: 320 }} />
-        <TextField size="small" type="number" inputProps={{ min: 2, max: 12 }} label="Игроков (2-12)" value={playerCount}
-          onChange={e => setPlayerCount(Math.max(2, Math.min(12, Number(e.target.value) || 2)))} sx={{ width: 160 }} />
+        <TextField size="small" type="number" inputProps={{ min: 2, max: 8 }} label="Игроков (2-8)" value={playerCount}
+          onChange={e => setPlayerCount(Math.max(2, Math.min(8, Number(e.target.value) || 2)))} sx={{ width: 160 }} />
         {/* Join existing */}
         <TextField size="small" label="ID игры" value={gameIdInput} onChange={e => setGameIdInput(e.target.value)} sx={{ width: 200 }} />
         <Button variant="contained" onClick={() => joinExisting()} disabled={!gameIdInput.trim()}>Подключиться</Button>

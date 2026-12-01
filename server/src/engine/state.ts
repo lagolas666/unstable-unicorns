@@ -1,4 +1,5 @@
 import { Card, Zone } from '../../../shared/src/types';
+import type { GameFlow } from './gameFlow';
 
 export interface StableEffectEntry {
   key: string;
@@ -49,6 +50,10 @@ export interface GameState {
     // Сбрасывается в endTurn при передаче хода: пропуск живёт один ход, а не всю партию.
     skippedPhases?: string[];
   };
+  /** Present only for production playtest-MVP games; legacy/test seeds remain compatible. */
+  flow?: GameFlow;
+  /** Server-selected ruleset, not client-controlled. */
+  ruleset?: 'playtest_mvp' | 'full_catalog';
   cards: CardDictionary;
   // Shared piles for the whole table
   deck?: string[]; // top at end

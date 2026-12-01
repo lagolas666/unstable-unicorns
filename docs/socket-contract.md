@@ -43,7 +43,8 @@ type SocketErrorCode =
   | 'CARD_NOT_IN_HAND'
   | 'NO_ACTION_POINTS'
   | 'WRONG_PHASE'
-  | 'PENDING_ACTION';
+  | 'PENDING_ACTION'
+  | 'BLOCKED';
 ```
 
 Правила:

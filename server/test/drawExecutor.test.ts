@@ -174,7 +174,7 @@ describe('executor: draw и явный отказ нереализованных
 
       expect(ok).toBe(false);
       expect(snapshot(state, player)).toBe(before);
-      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining(`unhandled action kind: ${kind}`));
+      expect(warnSpy).not.toHaveBeenCalled();
     });
   }
 
@@ -191,7 +191,7 @@ describe('executor: draw и явный отказ нереализованных
 
     expect(ok).toBe(false);
     expect(snapshot(state, player)).toBe(before);
-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('unhandled action kind: definitely_not_a_kind'));
+    expect(warnSpy).not.toHaveBeenCalled();
   });
 
   // pull: 1 случайная карта из руки выбранного соперника в руку владельца

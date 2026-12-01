@@ -364,7 +364,29 @@ describe('V7-4 follow-up: event source contracts', () => {
       },
     );
     const id = await createGame(state);
+    const entry = games.get(id) as any;
+    const before = _label === 'effect' ? {
+      state: structuredClone(entry.state),
+      pending: structuredClone(entry.pending),
+      logs: structuredClone(entry.logs),
+      revision: entry.revision,
+      pendingTimeout: entry.pendingTimeout,
+    } : null;
     const opened = await play(id, card, _label === 'cost' ? { chosenCostTargets: [victim] } : { targets: [victim] });
+    if (_label === 'effect') {
+      expect(opened.status).toBe(400);
+      expect(opened.body).toEqual({
+        code: 'BLOCKED',
+        message: 'Sacrifice-trigger paths are not available in V2',
+      });
+      expect(games.get(id)).toBe(entry);
+      expect(entry.state).toEqual(before!.state);
+      expect(entry.pending).toEqual(before!.pending);
+      expect(entry.logs).toEqual(before!.logs);
+      expect(entry.revision).toBe(before!.revision);
+      expect(entry.pendingTimeout).toBe(before!.pendingTimeout);
+      return;
+    }
     expect(opened.status).toBe(200);
     const played = await resolvePlayWindow(id, opened);
     expect(played.status).toBe(200);

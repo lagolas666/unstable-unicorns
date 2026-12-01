@@ -1,7 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
-import path from 'path';
 import fs from 'fs';
 import mongoose from 'mongoose';
 import http from 'http';
@@ -15,6 +14,7 @@ import unicornsRouter from './routes/unicorns';
 import lobbyRouter from './routes/lobby';
 import botRouter from './routes/bot';
 import simRouter from './routes/sim';
+import { uploadsDir, legacyUploadsDir } from './utils/uploads';
 
 const app = express();
 
@@ -34,12 +34,12 @@ app.use((_req, res, next) => {
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true }));
 
-// Static for uploads
-const uploadsDir = path.resolve(process.cwd(), 'uploads');
+// Основной каталог имеет приоритет; прежний доступен только для чтения.
 if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
 app.use('/uploads', express.static(uploadsDir));
+app.use('/uploads', express.static(legacyUploadsDir));
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true });

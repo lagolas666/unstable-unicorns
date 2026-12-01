@@ -1,147 +1,62 @@
-# PROJECT_MAP — Карта задач «Неудержимые единороги»
+# PROJECT_MAP — актуальная карта задач
 
-> Последнее обновление: 16.11.2026 — добавлено общее правило локальной проверки через Playwright Chromium; начат UI smoke-подэтап админки карт. V7-4: этапы 1–4 инфраструктуры приняты (schema/frame/pump/DrawFrame lifecycle); runtime draw-trigger continuation отложена по решению Даниила (вариант B). Два integration RED `v74ExecutorDrawTrigger.test.ts` остаются вне текущего scope. См. `docs/HANDOFF_2026-11-16.md`.
-- **V7-3 ПРИНЯТ: prevent/destroy, prevent/on_enter_stable, reactive_trigger, modify_action. Все 5 RED-тестов зелёные. Регрессия 63/63 suites, 541 passed, 4 skipped.**
-- **Решение Даниила (14.11.2026): сложную механику отмены жертвы для «Вмешательства» пока не реализовывать; карту временно не включать в колоду. В JSON-каталогах она помечается `active:false`, `deck_count:0`. Это откладывает только данную ветку V7-4, не всю V7-4.**
-> Правило: агент начинает работу → переводит задачу в **В работе**; завершает → в **На проверке**; Аналитик/Тестировщик → в **Готово**.
-> Общее правило локальной UI-проверки для всех агентов: использовать Python Playwright с headless Chromium из `_tools/.venv-playwright`, сначала ждать `networkidle`, затем проверять отображение/консоль; localhost не открывать через встроенный `browser_open`. Скрипты и новые артефакты проверок хранить в `_tools/`.
-
----
-
-## 🟢 Готово (Done)
-
-| Задача | Принято | Кем |
-|--------|---------|-----|
-| V7-4 этап 1 — schema-only `ContinuationEnvelope` (`JsonValue`, `version: 1`, optional `GameEntry.continuation`); принято только как контракт хранения, не как runtime continuation | 15.11.2026 | Аналитик — независимая проверка: `cd server; npx tsc --noEmit` exit 0; `git diff --check -- server/src/gameStore.ts` exit 0. Полный Jest остаётся красным: 66 suites passed / 1 failed; 575 passed / 2 failed / 4 skipped. Оба RED — `v74ExecutorDrawTrigger.test.ts` (строки 57, 138), вне schema-only scope; V7-4 целиком НЕ принята. В diff также присутствуют `pendingQueue`/`QueuedReaction`; авторство не установлено и им не атрибутируется этот этап. |
-| V7-4 этап 2 — `continuation.ts`: typed plain-data Play/Effect/Action/Trigger/Draw frames, pure stack/cursor helpers и envelope JSON validation/round-trip; runtime не подключён | 15.11.2026 | Аналитик — тест `continuation.test.ts` 11/11, `npx tsc --noEmit` exit 0; полный Jest 67/68 suites, 586 passed / 2 failed / 4 skipped. Оба RED — ожидаемые `v74ExecutorDrawTrigger.test.ts` (строки 57, 138), вне scope этапа 2. |
-| V7-4 этап 3 — чистый `pumpStep` guard в `continuation.ts`: блокирует при active/queued pending, иначе сообщает верхний кадр или complete; без runtime-вызовов и мутации continuation | 15.11.2026 | Аналитик — независимый целевой Jest `continuation.test.ts` + `continuationPump.test.ts`: 2 suites / 16 tests PASS; `npx tsc --noEmit` exit 0; scoped `git diff --check` exit 0. Полный Jest: 68/69 suites, 591 passed / 2 failed / 4 skipped; оба известных RED `v74ExecutorDrawTrigger.test.ts:57,138`; предупреждение об async operations. Чужой `docs/MONETIZATION_AND_AVATARS.md` whitespace вне scope. Принят только pump infrastructure, не gameplay continuation/V7-4. |
-| V7-4 этап 4 — чистые DrawFrame lifecycle helpers (`nextDrawAttempt`, `resolveDrawAttempt`): следующая попытка/завершение, один результат на один добор, отмена расходует только текущую попытку; runtime/service не подключены | 15.11.2026 | Аналитик — независимо проверено: целевые Jest 3 suites / 27 tests PASS; `npx tsc --noEmit` exit 0. Полный Jest 69/70 suites, 602 passed / 2 failed / 4 skipped; оба известных RED `v74ExecutorDrawTrigger.test.ts:57,138`; предупреждение о незавершённых async operations. Изменения в новых untracked файлах проверены чтением; `git diff --check` к ним не применим. Принимается только lifecycle helpers, не runtime draw continuation/V7-4 целиком. |
-| Тестовая регрессия Card effect trigger schema — все 19 `CATALOG_TRIGGERS`, все 8 `LEGACY_TRIGGERS` принимаются; неизвестный trigger отклоняется (`server/test/cardTriggerSchema.test.ts`) | 16.11.2026 | Аналитик — независимо проверено: целевой Jest 1 suite / 28 tests PASS; `npx tsc --noEmit` exit 0; `git diff --check -- server/test/cardTriggerSchema.test.ts` exit 0; файл теста — единственное изменение исполнителя. Полный Jest: 70/71 suites, 630 passed / 2 failed / 4 skipped; оба ожидаемых вне scope RED — `v74ExecutorDrawTrigger.test.ts:57,138`; предупреждение о незакрытых async operations. Принят только test-only этап, не runtime/V7-4 целиком. |
-| P3.3 — test-only `/api/game/test/*` endpoints вынесены в `testHelpers.ts`; test router подключён в `testApp.ts` и 8 legacy apps, production isolation подтверждён (`testHelperIsolation.test.ts`) | 16.11.2026 | Аналитик — целевые 9 suites / 136 tests PASS, включая production isolation; `npx tsc --noEmit` и scoped `git diff --check` — exit 0. Полный Jest: 71/72 suites, 631 passed / 2 failed / 4 skipped; единственный failing suite — два известных вне scope RED `v74ExecutorDrawTrigger.test.ts:57,138`; Jest сообщил о незавершённых async operations. P3.3 принят в согласованном scope; общий Jest остаётся красным по отдельной V7-4 задаче. |
-| UI-этап словаря эффектов: подключить `GET /api/cards/vocabulary` к обоим визуальным DSL-редакторам (`visualMode`/`meVisualMode`), использовать динамические kind/trigger options, сохранять неизвестные текущие значения; неподдерживаемые builder kind нельзя добавлять, UI объясняет ограничение | 16.11.2026 | Аналитик — независимо проверено: оба редактора используют общие словарные options и сохраняют текущие значения в options; для unsupported kind обе кнопки disabled и у каждой отображается условный Alert с объяснением. Свежий `npm --prefix client run build` — exit 0 (1078 modules; chunk-size warning); `git diff --check -- client/src/pages/Admin.tsx` — exit 0. Принят только UI-этап, визуальная проверка в браузере не выполнялась. |
-| База данных: 329 карт в v2, Mongoose схема Card.ts | 07.11.2026 | Аналитик |
-| Словарь эффектов docs/effect-vocabulary.md (43 kind, 19 trigger) | 07.11.2026 | Аналитик |
-| exclude_self — фильтр matchesFilter (E1–E4 зелёные) | 06.11.2026 | Аналитик |
-| BUG-SWAP-05 — терминальный 409 при невозможном обмене | 07.11.2026 | Аналитик |
-| BUG-SWAP-05 follow-up — swapChoiceRequirement, swapCandidatesFor | 07.11.2026 | Бэкенд |
-| Загрузка изображений карт (POST /api/upload, PUT /api/cards/:id) | 05.11.2026 | Аналитик |
-| enter-эффекты из данных (вариант 1, on_enter_stable из v2) | 05.11.2026 | Бэкенд |
-| Малыш — isNurseryOnly, source_zone, routes/game.ts | 05.11.2026 | Аналитик |
-| BUG-01 (hand_limit таймер, автосброс запрещён) | — | Бэкенд |
-| BUG-02 (отменённая Neigh уходит в сброс) | — | Бэкенд |
-| Гипнорог (H1–H4 зелёные) | — | Бэкенд |
-| Движок gameInstance.ts — 14 зелёных сьютов | — | Бэкенд |
-| scope — приёмка закрыта, мутация self→[] не просится | 04.11.2026 | Аналитик |
-| Опциональные эффекты — affordancesFor, optionalSkipped | 02.11.2026 | Аналитик |
-| Тесты API-контракта (apiContract.test.ts, 17 it) | 11.11.2026 | Тестировщик |
-| Документ API_CONTRACT.md переписан под реальный код (D-1,D-3,D-5,D-6,D-7) | 11.11.2026 | Аналитик |
-| D1b-2: решафл сброса в колоду при доборе (reshuffleDiscardIntoDeck в executor.ts) | 11.11.2026 | Аналитик |
-| D-2: поле `code` в REST-ошибках — гейт 535/531/0/4, мутация штатная | 11.11.2026 | Тестировщик |
-| V7-1-2: while_in_stable диспетчер — executor.ts L236-266, 24 карты, 8 тестов зелёные | 12.11.2026 | Аналитик |
-| D-2b/c/d: SocketErrorCode расширение кодами nothing_pending и импорт ServiceErrorCode | 11.11.2026 | Бэкенд |
-| V7-3: заглушки while_in_stable kind (prevent/destroy, prevent/on_enter, reactive_trigger, modify_action) | 12.11.2026 | Бэкенд |
-| Oceloticorn Neigh flags: data-driven regression tests and fallback removal accepted; 6/6 targeted, full Jest 66 suites / 572 passed / 4 skipped, TSC 0 | 13.11.2026 | Аналитик |
-| V7-4 остаточный REST API contract: §1.5 `resolvePending` (`confirm`, optional decline/skip, владелец окна, отмена, HTTP outcomes) сверён с `resolvePendingNow` | 13.11.2026 | Аналитик |
-
----
-
-## 🔵 На проверке (QA)
-
-| Задача | Передано | Проверяет |
-|--------|----------|-----------|
-| Удалить только невалидный post-success direct `cancel` RED; целевые/полные гейты сверены | 14.11.2026 | Аналитик — ПРИНЯТО: целевой 11/11; Jest 66 suites / 572 passed / 4 skipped, TSC exit 0; предупреждение async operations оставлено отдельным follow-up. |
-| UI smoke-проверка обоих visual DSL-редакторов админки (создание + редактирование, mock-вид, fallback словаря) через Playwright Chromium: 23/23 OK | 16.11.2026 | Аналитик — проверить отчёт `_tools/admin_dsl_smoke_report_2026-11-16.md` и 7 скриншотов в `_tools/admin_dsl_smoke_artifacts/` |
-
-
----
-
-## 🟡 В работе (In Progress)
-
-> Актуально на 16.11.2026: активной runtime-задачи V7-4 draw continuation сейчас нет. Запись о ранее планировавшемся draw pre-trigger/PlayFrame ниже историческая и superseded решением Даниила (вариант B); runtime-интеграция отложена. Текущая сводка и проверенный Git-блокер: `docs/HANDOFF_2026-11-16.md`.
-
-
-| Задача | Исполнитель | Старт |
-| V7-4 draw continuation runtime - DEFERRED 2026-11-16 (Daniil, option B). Infrastructure stages 1-4 only; no gameplay runtime. Two integration RED cases in `v74ExecutorDrawTrigger.test.ts` remain outside current scope (last targeted Jest: 2 failed, exit 1). Resume only after separate scope approval. Details: `docs/HANDOFF_2026-11-16.md`. | Deferred | 2026-11-16 |
-
-
-## 🔴 Бэклог (Backlog)
-
-### Приоритет 2 — V7-3: оставшиеся while_in_stable kind
-- [x] RED-тесты (Тестировщик) — готовы, v7RedMissingKinds.test.ts
-- [x] Архитектура реакций (reactive_trigger, modify_action, prevent/destroy, prevent/on_enter) — заглушки
-
-### Приоритет 3 — Декомпозиция `server/src/routes/game.ts` (текущий файл ~1180 строк)
-- [x] Вынести gameStore.ts (`Map games`); REST-роуты импортируют общий store
-- [x] Перевести socket-обработчики на общий `gameStore` (`getGame`); legacy socket-обработчики отдельного gameInstance отсутствуют
-- [x] Этап P3.3 (Бэкенд + Тестировщик): вынести test-only `/api/game/test/*` endpoints из `routes/game.ts` в отдельный router, подключаемый только в `testApp.ts`; сохранить URL, адаптировать 8 legacy test apps, напрямую монтирующих `gameRouter`, и подтвердить production isolation — принят Аналитиком 16.11.2026; доказательства и известные вне-scope RED в таблице Done.
-
-### Приоритет 5 — Админка карт
-- [x] Расширить допустимые trigger-значения Mongoose: единый `TRIGGERS` (19 catalog + 8 legacy) и schema regression проверены 16.11.2026 (`cardTriggerSchema.test.ts`, 28 tests)
-- [x] Динамический словарь эффектов из `catalog.v2.json` — этап 1: read-only `GET /api/cards/vocabulary`; уникальные непустые отсортированные `kinds`/`triggers`, без DB/runtime. Принято Аналитиком 16.11.2026: целевой Jest 1/1, `npx tsc --noEmit` и scoped diff-check exit 0; полный Jest ограничен двумя известными вне-scope RED `v74ExecutorDrawTrigger.test.ts:57,138`.
-- [x] Подключить словарь `GET /api/cards/vocabulary` к обоим визуальным DSL-редакторам админки: общие API kind/trigger options, сохранение неизвестных текущих значений, disabled + объясняющий Alert для неподдерживаемых builder kind. Принято Аналитиком 16.11.2026 после независимой проверки `client/src/pages/Admin.tsx`; свежий frontend build и scoped diff-check прошли. Браузерная проверка не выполнялась.
-- [ ] UI редактирования эффектов карты — **подэтапы приняты Аналитиком 16.11.2026:** `EffectChipsPanel` показывает действия в обоих DSL-редакторах; условный показ существующих контролов формы использует `KIND_BUILDERS[kind].fields` в обоих редакторах, с fallback для unsupported kind и без пустых рядов. **Подэтап «семантические иконки action-чипов» ПРИНЯТ Аналитиком 16.11.2026:** `GROUP_ICONS` в `EffectChip.tsx`, glyph 12px слева по `CHIP_DESIGNS[kind].group` (не по имени карты/action kind); подписи, quantity, trigger tooltip, цвета/геометрия не менялись. Неизвестный kind сохраняет текстовый fallback с группой `special` и её иконкой; неизвестная группа отображается без иконки, текст остаётся читаемым. Независимые гейты: свежие `npm --prefix client run build` и `git diff --check -- client/src/components/EffectChip.tsx` — exit 0. Figma-сверка не выполнялась (REST 429); локальная проверка в Playwright Chromium назначена следующим коротким этапом; общий UI пункт остаётся открытым. Детали — `docs/MEMORY.md`.
-
-### Follow-up отдельно от V7-4
-- [x] Hand-limit Timeout — read-only диагностика: Jest open-handle warning локализован в `playContract.test.ts` E3, который открывает hand-limit окно и завершает тест без cleanup. `bug01HandLimitTimer.test.ts` (1/1) и `handLimitTurnTimer.test.ts` (4/4) проходят без warning; lifecycle `closePending()`/`deleteGame()` очищает timeout. Runtime-дефект не подтверждён; узкий fix-stage — cleanup созданной игры/окна в teardown теста E3, без правок `server/src/**`.
-- [ ] Hand-limit Timeout — **cleanup E3 внесён и scoped-проверка пройдена; приёмка заблокирована полным Jest**. В `server/test/playContract.test.ts` тело E3 обёрнуто в `try/finally`, `finally` вызывает `deleteGame(id)` для штатной очистки pending timeout; runtime не менялся. Независимая проверка: целевой Jest `playContract.test.ts --detectOpenHandles` — 1 suite / 15 tests PASS, open-handle warning отсутствует; `npx tsc --noEmit` и scoped `git diff --check` — exit 0. Полный `npm test` из `server/` — exit 1: 70/71 suites, 630 passed / 2 failed / 4 skipped; оба падения в вне-scope `v74ExecutorDrawTrigger.test.ts:57,138`, плюс Jest сообщает о незавершённых async operations. Остаётся BLOCKED по полному гейту; не приписывать два V7-4 RED cleanup-изменению. Изменён только целевой тест.
-
-- [ ] V7-4 follow-up draw-trigger — **ОТЛОЖЕНО 16.11.2026 по выбору Даниила (вариант B):** текущая реализация ограничена уже принятыми чистыми DrawFrame lifecycle/helpers; runtime-интеграция не выполняется, отдельный helper этап не передаётся, поскольку чистые helpers уже приняты (V7-4 этап 4). Интеграционные RED `v74ExecutorDrawTrigger.test.ts` остаются известными и не принимаются как критерий helper-only scope: JSON restore двух draw и nested `on_opponent_sacrifices`/outer-effect ordering требуют сериализуемого effect cursor и подключения обоих `trigger_effect` service pending paths. Последняя targeted проверка Бэкенда: 2 failed, exit 1; код не менял; полный Jest/tsc не запускал. Возобновлять только по отдельному решению о runtime continuation scope. Не менять официальный `/draw`/`deferredDraw`, arbitrary deferred effects, пред-sacrifice/general cancel. Существующие shared diffs не атрибутировать; никаких сравнений по имени карты.
-- [ ] Direct `cancel` в executor — ОТЛОЖЕНО 14.11.2026 по решению Даниила: текущий тест `direct cancel action in a non-draw trigger...` в `server/test/v74FollowupTriggers.test.ts` признан невалидным критерием, поскольку `on_opponent_sacrifices` — post-success событие и активной цели `stack` уже нет. Не реализовывать фиктивный no-op и не отменять/откатывать жертву задним числом. Возобновлять только с отдельным тестом, где `cancel` получает реально активную цель.
-- [x] Каталог-инварианты Nursery актуализированы Тестировщиком (14.11): только `server/test/nurseryDeal.test.ts`; расчёт включённых копий использует `active` и `deck_count`; целевые Nursery 10/10 и Neigh/F9 6/6 зелёные.
-- [ ] V7-4: `on_opponent_would_sacrifice` и механика «Вмешательства» — ОТЛОЖЕНО 14.11.2026 по решению Даниила. Не реализовывать и не включать карту в игру до отдельного возобновления. Контракт на будущее: отмена до перемещения/триггеров; отменённая стоимость входа отправляет единорога в сброс; отмена первой жертвы прекращает эффект. Старый post-success RED невалиден для этого поведения. В JSON-каталогах карта отключается `active:false`, `deck_count:0`; состояние Mongo отдельно проверить при возобновлении, без изменений БД без отдельного разрешения.
-- [x] Удалить name-based fallback Oceloticorn из `server/src/routes/game.ts`; поведение data-driven через flags. Regression: `ocelotcornNeighFlags.test.ts` 6/6; полный гейт 66 suites / 572 passed / 4 skipped; TSC 0 (13.11.2026).
-- [x] Актуализировать §1.5 `docs/API_CONTRACT.md`: `confirm`, optional `trigger_effect`, владелец окна, отказ без подтверждения, `skip`, ветки отмены и HTTP outcomes; сверено с REST-реализацией.
-
-### Приоритет 6 — Перенос макетов из Figma
-- [ ] Ассеты 1:1
-- [ ] UI компоненты
-- [ ] **Анимации и Game Feel (Фронтенд, отложено до завершения текущего спринта):** добавить анимации появления карт, наведения, розыгрыша карты и тряски экрана, используя Framer Motion; детали и таблица анимаций — согласно ранее согласованной таблице Даниила.
-
-### Приоритет 7 — Система Аватаров и Монетизация *(отложено; не брать в работу до завершения текущего спринта и отдельного решения о старте)*
-- [ ] Схема БД для аватаров: отдельные данные/коллекция аватаров и поле `bonuses: string[]`; аватар — отдельный визуальный слот, не игровая карта. Основа: `docs/MONETIZATION_AND_AVATARS.md`, блок 2.
-- [ ] Триггер `on_game_start` для бонусов аватара: применить согласованные стартовые бонусы при старте игры с соблюдением ограничений и баланса из `docs/MONETIZATION_AND_AVATARS.md`; gameplay/pay-to-win детали уточнять до реализации.
-- [ ] UI экрана выбора аватара: первый вход — выбор 1 из 3 обычных аватаров, предпросмотр, редкость/бонус/описание и подтверждение; основа: раздел 6.1 `docs/MONETIZATION_AND_AVATARS.md`.
-
----
-
-## 📋 Архив закрытых задач
-
-| Задача | Дата |
-|--------|------|
-| exclude_self — фильтр в executor.ts | 06.11.2026 |
-| BUG-SWAP-05 (терминальный 409 при 0 кандидатах) | 07.11.2026 |
-| Словарь эффектов docs/effect-vocabulary.md | 07.11.2026 |
-| Тесты API-контракта (17 тестов, 4 мутации) | 11.11.2026 |
-| API_CONTRACT.md переписан под реальный код | 11.11.2026 |
-| V7-1-2: while_in_stable диспетчер (24 карты) | 12.11.2026 |
-| D-2b/c/d: SocketErrorCode расширение | 11.11.2026 |
-| Priority 4: снятие name-сравнений | 12.11.2026 |
-| Анализ покрытия while_in_stable (effect-coverage.md) | 12.11.2026 |
-| V7-4 follow-up draw-trigger ? DEFERRED 16.11.2026 by Daniil (option B). The pure DrawFrame helpers (stage 4) are accepted; no runtime pre-trigger, effect-cursor continuation, or service pending integration is in scope. Two integration RED tests remain unresolved/out of scope. Resume only after separate scope approval. | Deferred | 16.11.2026 |
-
-- **Принято 14.11.2026:** Тестировщик удалил только тест `direct cancel action in a non-draw trigger is supported without executor fallback warning` из `server/test/v74FollowupTriggers.test.ts`; implementation/остальные тесты не заявлены изменёнными. Независимо: целевой набор 11/11 PASS; свежий `npm test -- --runInBand --silent` — 66/66 suites, 572 passed, 4 skipped, exit 0; `npx tsc --noEmit` — exit 0. Jest сообщил об оставшихся асинхронных операциях после прогона (отдельный hand-limit Timeout follow-up). Принято только снятие невалидного RED; Direct `cancel` отложен до контракта с реально активной stack-целью. V7-4 не принят.
-
-
-> 15.11.2026 — `server/test/v74ExecutorDrawTrigger.test.ts` создан Тестировщиком и оставлен RED по двум согласованным контрактам: nested draw не должен расходовать deck до `on_opponent_would_draw` pending; при JSON restore ожидается сохранённый pending и возобновление всей `play` цепочки ровно один раз. BLOCKED от Тестировщика — обе несостыковки production continuation; он не менял исходники, probe удалён, полный baseline/TSC не запускались. Аналитик сверил с `docs/MEMORY.md` и утверждённым draw/play continuation scope в этой карте: тестовые ожидания не менять без нового решения; передать Бэкенду устранение root cause только в `server/src/**`, затем потребовать свежие целевой/полный Jest + `tsc --noEmit` и независимую приёмку. Пред-sacrifice остаётся отложен.
-
-
-> 15.11.2026 — уточнение после read-only аудита Бэкенда: этап (1) frame union/storage НЕ передавать в реализацию до завершения полного инвентаря достижимых caller-циклов и их continuation-state. Найдены дополнительные вложенные продолжения через вход в стойло, уничтожение, поиск/перемещение и жертву; пять общих типов сами по себе не доказывают достаточность схемы. Следующий handoff — только read-only аудит с точками кода, стадиями/cursor/накопителями каждого достижимого caller и перечислением сериализуемого локального состояния. Изменение runtime и тестов не входит; scope `/draw`/`deferredDraw` остаётся исключённым. После аудита Аналитик фиксирует минимальный безопасный scope схемы.
-
-
-> 15.11.2026 — уточнение BLOCKED после частичного аудита: backend подтвердил точку `POST /:id/playWithTargets` в `server/src/routes/game.ts` (801–918), отдельный play pipeline с `resolveActions`, циклом `resolveEffect`, enter-effects и `dispatchTrigger`; также не доказаны маршрутизация всех play roots до continuation и достижимость повторных `case 'sacrifice'`/`case 'destroy'`. Поэтому общий аудит остаётся открытым. Следующий запрос узко проверяет эти барьеры и трассирует, входит ли `playWithTargets` в согласованный play/draw scope (есть ли достижимый draw + pending continuation); не реализовывать схему и не менять тесты/код. Текущий backend report — частичный, полноту caller inventory не подтверждает.
-
-
-> 15.11.2026 — закрыт узкий follow-up caller-аудита: `POST /api/game/:id/playWithTargets` подтверждён как достижимый будущий root для `kind: draw` из `on_play` через `resolveEffect → executeAction → executeDraw`; текущий `executeDraw` не создаёт `on_opponent_would_draw` pending (явный dispatch в `gameService.ts` относится к отдельному `/draw`/`deferredDraw`, исключённому из scope). Повторные `case 'sacrifice'`/`case 'destroy'` в исполняющем switch недостижимы: первые ветви завершаются `return`; одноимённые case в `isActionPossible` — отдельная feasibility-проверка. Это не закрывает полный caller inventory: `playWithTargets` после открытия будущего child-pending должен сохранять весь незавершённый play route/context, а оставшиеся достижимые caller/return циклы и локальные continuation-state не инвентаризированы. Schema/storage по-прежнему отложены; следующий шаг — read-only полный инвентарь согласованного play/draw scope с точками вызова/возврата, стадиями, cursor/accumulator и сериализуемым локальным состоянием; `/draw`/`deferredDraw`, пред-sacrifice/general cancel и arbitrary deferred effects исключены.
-
-
-> 15.11.2026 — Результат расширенного read-only caller-аудита Бэкенда: описаны continuation-state для общих resolve loops, enter/destroy/pull/search/move/sacrifice и вложенных placement путей; отчёт прямо НЕ подтверждает полноту caller inventory/frame union. Схему/storage не реализовывать. Остаётся классифицировать достижимые roots и границы scope: `playWithTargets`, dispatcher/turn-start direct `resolveEffect`, реакционный `on_opponent_plays_neigh`, а также доказать, какие из них могут породить будущий draw pending и какие возвраты требуют сериализации. Следующий handoff — только read-only точечная трассировка этих roots до draw/return; никаких runtime/test изменений. После закрытия этих границ Аналитик уточняет минимальный безопасный scope и только затем отдельный handoff на schema.
-
-
-> 15.11.2026 — Самостоятельная read-only проверка узких roots после BLOCKED от Бэкенда (`interrupted`): подтверждены три дополнительные точки, требующие классификации перед schema. `POST /:id/playWithTargets` (`routes/game.ts:671`, прямая ветка 801+) выполняет `resolveActions(costs)` и затем цикл `resolveEffect(on_play/immediate)`; после возврата ещё остаются placement/discard, post-play `dispatchTrigger`, списание AP и финализация ответа. `executeDraw` (`executor.ts:1340–1380`) сейчас немедленно меняет deck/hand и не открывает `on_opponent_would_draw`; ожидаемый pre-draw interception ещё не реализован, поэтому этот root включён в будущую область только при внедрении данного контракта.
+> В основных разделах оставлены только активная работа и незакрытый backlog. Полный исходный Kanban-снимок с Done/QA/архивом не восстановлен: `docs/ARCHIVE_TASKS.md` содержит только заголовок и отсутствует в Git; не считать его полным архивом; актуальные решения по контрактам — в `docs/GAME_RULES.md`, `docs/API_CONTRACT.md` и `docs/socket-contract.md`.
 >
-> Turn-start direct roots: `POST /turnStart` вызывает `triggerTurnStartEffects` (`executor.ts:217+`), чей проход напрямую `await resolveEffect` для обязательных `on_turn_start` эффектов внутри вложенных zone/card/effect loops; также `/turnStart/activate` и `/turnStart/choose` напрямую зовут `resolveEffect`. Они могут содержать data-driven `kind: draw`, но сейчас `executeDraw` не открывает would-draw окно. Reaction roots: обычные play paths dispatch `on_opponent_plays_neigh`; `reactNeigh` после оплаты Neigh увеличивает `cancelLevel` и dispatch-ит тот же event (`gameService.ts:1743–1759`). Эффект такой реакции исполняется из `resolvePendingNow` (`gameService.ts:2403+`); его контекст создаётся напрямую без `ctxFor`/`requestReactionWindow`, поэтому будущий nested would-draw dispatch здесь потребует отдельно обеспечить callback и учесть внешний pending/queue.
->
-> Граница аудита остаётся открытой: это классификация только названных roots, не полный inventory всех достижимых callers/cursors и не обоснование достаточности frame union. Schema/runtime/test не менялись; новые tool-driven тесты не запускались. До отдельного решения проверить полный caller graph, контекстную инъекцию для trigger-effect resume и минимальные serializable post-child данные. `/draw`/`deferredDraw`, arbitrary deferred events и пред-sacrifice/general cancel остаются вне scope.
+> Правило статуса: исполнитель начал — **В работе**; закончил — **На проверке**; Аналитик/Тестировщик независимо принял — **Готово**. После приёмки закрытая задача переносится в архив. Tasks page синхронизирована 22.11.2026: добавлены 12 недублирующих карточек по открытому backlog; текущие A.2a/QA карточки переиспользованы.
 
+## 🟡 В работе
 
-> 15.11.2026 — Декомпозиция по запросу Даниила «не держать одну задачу днями»: вместо ещё одного общего аудита первый implementation handoff узкий и ограничен одним файлом `server/src/gameStore.ts`: добавить только версионируемую JSON-safe оболочку continuation (`version`, stack `frames` из рекурсивного JSON-типа) как необязательное поле GameEntry. Не добавлять executor behavior, frame semantics/cursors, route wiring и не трогать тесты. DONE: diff только в указанном файле; данные оболочки проходят JSON.stringify/parse без потери; `cd server && npm test -- --runInBand --silent` exit 0; `cd server && npx tsc --noEmit` exit 0. После проверки этот мини-этап закрывается; следующий отдельный handoff — Тестировщику на узкий round-trip тест envelope, затем отдельный этап для первого frame-вида. Если оболочка не проходит оба гейта/требует затронуть другие production files, исполнитель сразу BLOCKED с конкретной причиной, не расширяет scope.
+### Coordinator Contract V1 — A.2a-resolve
+
+**Исполнитель:** @Единорог Бэкенд. **Статус:** в работе; effect-draw continuation ещё не подключено к runtime. 24.11.2026 Даниил разрешил continuation в существующем V1 `{version:1,frames}` и включил timer callback в scope A.2a. Без смены API/envelope и name-based логики; nested sacrifice, direct cancel, `playWithTargets`/redirect остаются вне scope. Backend подтвердил baseline `v74ExecutorDrawTrigger`: 5 failures (4 pre-draw и 1 nested sacrifice), BLOCKED без правок. Следующий этап — effect-draw continuation с resume после ручного resolve, затем timer callback; после каждого этапа независимая приёмка. Engineering Backend остановился BLOCKED: все четыре целевых файла уже содержат незакоммиченные изменения, включая связанный continuation код; он ничего не редактировал и проверок не запускал, авторство/готовность diff неизвестны. Нужен read-only разбор или разрешение владельца до редактирования этих файлов. Home featured-images остаётся BLOCKED: нет подтверждённой живой выборки. Исполнители — только Engineering-команда; без отдельной Code-сессии или иных субагентов. Общий gate не зелёный; подробности — `docs/MEMORY.md`. Cockpit-аудит не принимать без проверки отчёта.
+
+Замкнуть полный транзитивно достижимый контур ручного `resolvePendingNow` в transaction-aware working copy с commit-before-publish. Включить все достижимые pending kinds и вызываемые resolver пути, включая `deferredDraw`, `drawCard`/trigger dispatch, helpers (choice/hand-limit/queued reaction — если достижимы) и staging всех побочных эффектов. Частичная миграция неприемлема, если достижимый путь пишет в live store или публикует до commit. API-контракт не меняется.
+
+**DONE, когда:**
+- независимая трассировка подтверждает, что каждый достижимый путь `resolvePendingNow` использует working copy, а commit/revision предшествуют публикации;
+- rollback/ошибка не оставляют live mutations, timers или внешних side effects; успешный commit публикует staged effects ровно один раз;
+- добавлены REST и socket regression-тесты для охваченных путей;
+- backend предоставляет свежие выводы полного `npm test`, `tsc --noEmit`, `git diff --check`, все с exit code 0; затем проводится независимая приёмка.
+
+**Последний статус (21.11.2026):** Backend завершил узкий source audit `resolvePendingNow`; независимая проверка Аналитика подтвердила transaction copy → commit → staged publish в ручном REST/socket контуре. `runGameTransaction` клонирует state/pending/queue/deferredDraw/logs и буферизует события; `resolvePendingNow` передаёт tx через `performPlayNow`, resolver helpers, очередь и `resumeDeferredDraw`; `ctxFor` берёт данные из tx entry, live store проверяет только на существование. Узкая правка отклонённого `RouteOutcome` теперь бросает до commit и возвращает исходный rejected outcome; независимый targeted gate `awaitChoiceGuard.test.ts` + `resolvePendingOwner.test.ts` — 2 suites/12 tests PASS, `npx tsc --noEmit` и `git diff --check -- server/src/gameService.ts` — exit 0. Это подтверждает rollback candidate, но не весь A.2a: diff `gameService.ts` включает и прежние общие изменения.
+
+**Jest-артефакты и классификация (21.11.2026):** Два сохранённых JSON `_tools/jest_full_fresh_20261121_003726_786.json` и `_tools/jest_full_fresh_20261121_004132_196.json` — идентичные по failing suites снимки с `startTime` 00:17:28Z и 00:21:33Z: каждый показывает 8 failed suites, 18 failed tests, 71/79 suites, 652 passed, 4 pending; в них подтверждены одинаковые 18 assertions. Это более ранние артефакты, не замена указанному позднее в прежнем статусе результату 7 failed suites / 16 failed tests / 72 passed suites / 654 passed / 4 skipped: локальный JSON именно для 7/16 в просмотренных местах не найден, поэтому этот более поздний итог остаётся сообщённым, но не независимо воспроизводимым доказательством.
+
+По сообщениям и контексту тестов: 9 failures в `v74ExecutorDrawTrigger`, `v74FollowupTriggers`, `onOpponentTriggers` и `continuationV2Runtime` классифицированы как A.2a-in-scope draw/trigger/continuation пути; 2 assertions `awaitChoiceGuard` также относятся к rollback, но являются историческим снимком и позднее targeted gate 12/12 прошёл. 5 failures из hand-limit timer и Redirect/`playWithTargets` контекстов вне текущего scope. Ещё 2 `reactions.test.ts` failures в повторном resolve/последовательном pending остаются UNKNOWN по причине/принадлежности. Mongo suite не стартовал из-за отсутствующего `MONGODB_TEST_URI` (ENV, не assertion). Это классификация отчетов, а не доказательство текущего состояния рабочего дерева.
+
+Аудит ручного resolve (21.11.2026, Backend, read-only): REST и socket сходятся в `resolvePendingNow → runGameTransaction`; ручной resolver берёт pending из tx entry и передаёт tx через `performPlayNow`, queued reactions и `resumeDeferredDraw`; `ctxFor` работает с tx entry, а `bus.emit`/publication staged до commit. `draw` trigger dispatch идёт по данным `trigger`; `resumeDeferredDraw` ждёт завершения pending/queue. При этом продолжение хвоста effect action пока не подтверждено как executor frame: JSON round-trip тесты не являются доказательством transaction rollback/publication. Отдельные границы: timeout `schedulePendingResolution` — прямой live resolver вне ручного tx контура; не включать в A.2a без пересмотра scope. `continuationV2Runtime.test.ts` требует version 2/gameId/windowId, что конфликтует с принятым §450 V1 `{version:1,frames}`; не менять контракт молча, классифицировать suite отдельно.
+
+A.2a остаётся **В работе**. **Статус 22.11.2026:** независимо воспроизведён REST defect в queued would-draw окнах: `resolvePendingNow` возвращал HTTP 200 с `{"message":"Reaction handler produced no response"}`, хотя commit уже устанавливал следующее `trigger_effect` pending; после второго resolve fallback возвращался даже при завершённом доборе. Причина подтверждена в `routeShim`: успешный callback не устанавливал response body. Backend добавил существующий контрактный ответ после resolve (`{state,pending}` при новом окне, иначе голый state); отдельный тест покрывает оба REST ответа. Независимо прошли целевые `v74FollowupTriggers.test.ts` + `resolvePendingResponse.test.ts` (2 suites/15 tests), затем `resolvePendingDrawTransaction.test.ts` + `resolvePendingResponse.test.ts` (REST/socket rollback и commit, 2 suites/5 tests), `npx tsc --noEmit` и `git diff --check` — exit 0. Полный Jest свежо не прошёл: 4 failed suites, 7 failed tests, 77 passed suites, 668 passed, 4 skipped; падения `bug01HandLimitTimer`, пять assertions в `v74ExecutorDrawTrigger`, `continuationV2Runtime` и Mongo suite, заблокированный отсутствующим `MONGODB_TEST_URI`. Поэтому A.2a и общий приёмочный gate не закрыты. **Свежая targeted-проверка 22.11.2026:** запуск `npm test -- --runInBand test/bug01HandLimitTimer.test.ts test/v74ExecutorDrawTrigger.test.ts` завершился exit 1, 2 suites/6 failures. Независимая read-only трассировка установила: `engine/executor.ts::executeDraw` перемещает карты напрямую без вызова `dispatchTrigger`, тогда как официальный `gameService.ts::drawCard` открывает `on_opponent_would_draw`; четыре ожидания pre-draw окна в effect-draw сценариях относятся к A.2a и требуют исправления на достижимом ручном пути. Пятый failure nested sacrifice требует nested trigger/продолжения внешнего эффекта; это запрещённое/отложенное расширение, не включать в узкий handoff. `bug01HandLimitTimer` проходит таймерную проверку и ломается после ручного resolve на проверке старого `entry.pending`: транзакционный commit заменяет запись игры; актуальность проверять через `games.get(id)`. Таймерный callback сам по себе вне ручного A.2a-resolve (хотя timeout входит в общий A.2 и требует отдельной проверки). Следующий безопасный scope — только достижимый ручной `kind: draw`: pre-draw dispatch до перемещения карты, продолжение без повторного dispatch/добора, REST+socket commit/rollback; не менять `continuation.ts`/V2 envelope, nested sacrifice continuation или timeout callback. Затем полный зелёный `npm test`, свежие `tsc --noEmit` и `git diff --check`.
+
+**Обновление 23.11.2026:** Даниил подтвердил сохранность незакоммиченных изменений и разрешил продолжить узкий этап в текущем checkout. Engineering + независимый Tester перепроверили исходники и существующий `resolvePendingDrawTransaction.test.ts`; файлов не меняли. Проверка подтвердила, что `executor.ts::executeDraw` переносит карты напрямую, без `on_opponent_would_draw`, а после реакции нет механизма возобновления точной позиции внутри effect action. Добавить только dispatch небезопасно: не гарантирует ровно один draw и продолжение хвоста эффекта. Требуемая continuation-инфраструктура выходит за текущие явные исключения, поэтому handoff **BLOCKED по scope**, не DONE. Тестовый файл уже покрывает REST/socket commit/rollback транзакционных границ. Свежие гейты из `server/`: `npm test` exit 1 (4 failed suites, 7 failed tests, 77 passed suites, 670 passed tests, 4 skipped; Jest завершился отчётом, но завис на открытых handles и остановлен с exit 1), `npx tsc --noEmit` exit 0; `git diff --check` из корня exit 0 (предупреждения LF/CRLF). Требуется решение о разрешении отдельного узкого continuation-подэтапа для effect-draw; до него A.2a остаётся открытой.
+
+### Принятый фундамент (не открытая задача)
+
+A.1 coordinator/revision/generation/pending-claim инфраструктура принята 19.11.2026 по scoped review (11/11 целевых тестов, TypeScript и diff-check exit 0). Gameplay integration и полный regression gate этим не закрыты. Текущий `docs/ARCHIVE_TASKS.md` содержит только заголовок, не полный архив; архивный снимок не восстановлен.
+
+## 🔴 Бэклог
+
+### Координация оставшихся игровых writers (после A.2)
+
+- **A.3:** интегрировать `turnStart`, discard и `passDraw` с Coordinator Contract; до реализации определить/соблюсти ownership и отказ до побочных эффектов. 30.11 независимо принята узкая миграция Socket `react` `kind: 'redirect'` на транзакции: handler использует `runGameTransaction` с transaction context; pending/state/logs и timer работают через working entry, публикация выполняется после commit. `server/test/socketRedirectTransaction.test.ts`; targeted gate: 3 suites / 62 tests PASS, `tsc --noEmit` и scoped `git diff --check` exit 0. По отчёту полный Jest завершился exit 1: 12 suites / 45 failed, 107 passed (819 tests). A.3 остаётся открытой; точный список других writers сверять по доступной истории и текущему коду.
+- **A.4:** отдельно оценить и согласовать миграцию `playWithTargets`; до этого действует `BLOCKED/400`.
+- Redirect same-actor auto-resolve миграцию не включать в A.2; требуется отдельный scope после анализа.
+
+### Frontend / UI
+
+- **Home featured-карты:** устранить/нормализовать недоступные image paths, которые однажды дали HTTP 404; после исправления повторить независимый smoke и подтвердить устойчивость случайной выборки.
+- **Перенос ключевых экранов по Figma:** после Home согласовать и выполнить desktop UI coverage/screenshots, затем вертикальные срезы; ассеты 1:1 и UI-компоненты уточнять по макетам. Точечную полировку не брать до согласованного переноса.
+- **UI-редакторы эффектов:** отдельно устранить горизонтальный overflow (ранее измерялся `scrollWidth=454` при viewport 390px) и повторно проверить после UI-редизайна.
+- **Анимации/Game Feel:** отдельными этапами после переноса ключевых экранов и подготовки GameRoom/зон стола; учитывать `prefers-reduced-motion`. Частицы и звук — отдельно по `docs/TZ_ANIMATIONS_FULL.md`.
+- **Canvas UI spike:** выбрать один узкий animation-сценарий и сравнить подход с текущим; не объединять с миграцией всего UI.
+
+### Отложено до отдельного решения о возобновлении
+
+- V7-4 `on_opponent_would_sacrifice` / «Вмешательство»: не реализовывать и не включать карту; JSON-каталоги используют `active:false`, `deck_count:0`. Mongo-состояние отдельно проверять, не менять без разрешения.
+- Direct `cancel` в executor: не реализовывать фиктивный no-op; возобновлять только с контрактом и тестом, где есть активная цель.
+- V7-4 draw continuation — прежний helper-only scope был отложен 16.11. Текущая A.2a включает достижимый ручной `resolvePendingNow` и timer callback по решениям Даниила 20–24.11; nested sacrifice и прочий произвольный V7-4 scope не включены.
+- **Приоритет 7 — Монетизация/аватары (самый низкий; отложено):** не начинать планирование заново или реализацию до завершения текущих более приоритетных этапов и отдельного GO на старт. Полная продуктовая основа уже есть в `docs/MONETIZATION_AND_AVATARS.md`; Figma-макеты уже подготовлены и учтены в `docs/FIGMA_FRONTEND_INVENTORY_2026-11-16.md` (64 фрейма, 32 пары тем). Новая Cockpit-карточка «планирование монетизации» дублирует существующие материалы: её следует считать отложенным backlog/ссылкой на артефакты, а не новой активной задачей. Реализацию экранов и систем начинать только отдельными согласованными вертикальными этапами после GO.
+
+## 📦 История
+
+Исторические закрытые записи следует сохранять в `docs/ARCHIVE_TASKS.md`; файл содержит только заголовок, не полный архив, и отсутствует в Git.

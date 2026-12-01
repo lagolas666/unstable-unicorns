@@ -1,8 +1,13 @@
 import React from 'react';
-import { Box, Typography } from '@mui/material';
+import { Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, Slider, Stack, Switch, TextField, Typography } from '@mui/material';
 import { useNavigate } from 'react-router-dom';
 import { useThemeMode } from '../hooks/useThemeMode';
 import { fonts, palette, homeMenu, homeDark } from '../theme/tokens';
+import darkWoodTable from '../assets/home/dark-wood-table.png';
+import darkFelt from '../assets/home/dark-felt.png';
+import darkCompanion from '../assets/home/dark-card-magical-companion.png';
+import darkHero from '../assets/home/dark-card-bold-hero.png';
+import backgroundMusic from '../assets/home/bgm-main.mp3';
 // Ассеты, выгруженные из Figma (файл UNICORNS, frame 17:34802)
 import woodTable from '../assets/home/wood-table.png';
 import sealOuter from '../assets/home/seal-outer.png';
@@ -11,7 +16,7 @@ import cardBeastMaster from '../assets/home/card-beast-master.png';
 import cardBabyPegas from '../assets/home/card-baby-pegas.png';
 // Живые данные сцены: ник — identity/localStorage, RTT и featured-карты — REST API
 import { api } from '../api';
-import { getNickname } from '../utils/identity';
+import { getNickname, setNickname } from '../utils/identity';
 import { resolveServerImagePath } from '../utils/cardImage';
 
 /** Базовый размер сцены макета (frame 17:34802, 1920×1080) */
@@ -28,6 +33,9 @@ function MenuStone(props: { x: number; y: number; label: string; violet?: boolea
     : { from: homeMenu.faceLilacTop, to: homeMenu.faceLilacBottom };
   return (
     <Box
+      component="button"
+      type="button"
+      aria-label={props.label}
       onClick={props.onClick}
       sx={{
         position: 'absolute',
@@ -41,6 +49,11 @@ function MenuStone(props: { x: number; y: number; label: string; violet?: boolea
         boxShadow: '0 6px 12px rgba(0, 0, 0, 0.73)',
         p: '6px',
         cursor: props.onClick ? 'pointer' : 'default',
+        textAlign: 'inherit',
+        font: 'inherit',
+        '&:focus-visible': { outline: `3px solid ${palette.atlasGold}`, outlineOffset: 4 },
+        '&:hover': props.onClick ? { filter: 'brightness(1.12)', transform: 'translateY(-2px)' } : undefined,
+        transition: 'filter 160ms ease, transform 160ms ease',
       }}
     >
       <Box
@@ -112,6 +125,11 @@ export default function Home() {
   const wrapRef = React.useRef<HTMLDivElement>(null);
   /** Масштаб сцены под доступную область shell (дравер 260px + паддинги) */
   const [scale, setScale] = React.useState(1);
+  const [activeDialog, setActiveDialog] = React.useState<'rules' | 'settings' | 'profile' | null>(null);
+  const [profileName, setProfileName] = React.useState(() => getNickname());
+  const [musicEnabled, setMusicEnabled] = React.useState(false);
+  const [musicVolume, setMusicVolume] = React.useState(25);
+  const audioRef = React.useRef<HTMLAudioElement>(null);
 
   /* ── Локальный ник игрока: источник — identity/localStorage (аккаунтов нет) ── */
   const [nickname, setNickname] = React.useState(() => getNickname());
@@ -164,6 +182,27 @@ export default function Home() {
 
   /* ── Токены сцены по режиму темы: светлый макет или приглушённый тёмный вариант ── */
   const dark = mode === 'dark';
+
+  const saveProfile = () => {
+    const nextName = profileName.trim().slice(0, 24);
+    if (!nextName) return;
+    setNickname(nextName);
+    setNickname(nextName);
+    setProfileName(nextName);
+    setActiveDialog(null);
+  };
+
+  const toggleMusic = (enabled: boolean) => {
+    setMusicEnabled(enabled);
+    const audio = audioRef.current;
+    if (!audio) return;
+    if (enabled) {
+      audio.volume = musicVolume / 100;
+      void audio.play().catch(() => setMusicEnabled(false));
+    } else {
+      audio.pause();
+    }
+  };
   const scene = {
     ink: dark ? homeDark.ink : palette.atlasInk,
     muted: dark ? homeDark.muted : palette.atlasMuted,
@@ -240,12 +279,11 @@ export default function Home() {
         >
           {/* ── Фон: деревянный стол (17:34901) + радужная лессировка 90% (17:34900) ── */}
           <img
-            src={woodTable}
+            src={dark ? darkWoodTable : woodTable}
             alt=""
             style={{ position: 'absolute', inset: 0, width: SCENE_W, height: SCENE_H, objectFit: 'cover' }}
           />
-          <div style={{ position: 'absolute', inset: 0, background: glaze, opacity: scene.glazeOpacity }} />
-          {dark && <div style={{ position: 'absolute', inset: 0, background: scene.dim }} />}
+          {!dark && <div style={{ position: 'absolute', inset: 0, background: glaze, opacity: scene.glazeOpacity }} />}
 
           {/* ── Слои стола по Figma: борт (17:34899) → кромка (17:34898) → сукно (17:34897) ── */}
           <div
@@ -285,7 +323,7 @@ export default function Home() {
               height: 860,
               borderRadius: homeMenu.feltRadius,
               /* Градиент сукна: CSS-угол 115.37° = atan2(1814, −860) из handles (0,0)→(1,1) при bbox 1814×860 */
-              background: scene.feltBg,
+              background: dark ? `url(${darkFelt}) center / cover no-repeat` : scene.feltBg,
               border: `3px solid ${scene.feltBorder}`,
               boxSizing: 'border-box',
               boxShadow: scene.feltShadow,
@@ -297,7 +335,12 @@ export default function Home() {
           <img src={sealRing} alt="" style={{ position: 'absolute', left: 679, top: 272, width: 562, height: 562 }} />
 
           {/* ── Карты героя (17:34854): featured-карты из GET /api/cards/featured/random; при пустой подборке или ошибке — заглушки из Figma ── */}
-          {featured.length === 2
+          {dark ? (
+            <>
+              <img src={darkCompanion} alt="Магический единорог и Повелитель зверей" data-testid="home-featured-card-dark" style={{ position: 'absolute', left: 1020, top: 313, width: 352, height: 429, objectFit: 'cover', borderRadius: 12 }} />
+              <img src={darkHero} alt="Малыш единорога и Малыш Пегасорог" data-testid="home-featured-card-dark" style={{ position: 'absolute', left: 1168, top: 275, width: 399, height: 527, objectFit: 'cover', borderRadius: 12 }} />
+            </>
+          ) : featured.length === 2
             ? featured.map((card, i) => {
                 const src =
                   resolveServerImagePath(card.image ?? undefined) ?? (i === 0 ? cardBabyPegas : cardBeastMaster);
@@ -563,9 +606,9 @@ export default function Home() {
 
           {/* Кнопки: 2 ряда по 2 (ряды 17:34821 и 17:34836) */}
           <MenuStone x={160} y={524} label="Играть" violet onClick={() => navigate('/lobby')} />
-          <MenuStone x={432} y={524} label="Правила" />
-          <MenuStone x={160} y={626} label="Настройки" />
-          <MenuStone x={432} y={626} label="Профиль" />
+          <MenuStone x={432} y={524} label="Правила" onClick={() => setActiveDialog('rules')} />
+          <MenuStone x={160} y={626} label="Настройки" onClick={() => setActiveDialog('settings')} />
+          <MenuStone x={432} y={626} label="Профиль" onClick={() => setActiveDialog('profile')} />
           <Typography
             sx={{
               position: 'absolute',
@@ -635,6 +678,24 @@ export default function Home() {
           ))}
         </div>
       </div>
+
+      <Dialog open={activeDialog === 'rules'} onClose={() => setActiveDialog(null)} fullWidth maxWidth="sm" aria-labelledby="home-rules-title">
+        <DialogTitle id="home-rules-title" sx={{ fontFamily: fonts.display, fontSize: 30 }}>Как играть</DialogTitle>
+        <DialogContent dividers><Stack spacing={1.5}><Typography>Соберите семь единорогов в своей конюшне, пока соперники меняют правила и мешают друг другу.</Typography><Typography>В свой ход возьмите карту, затем разыграйте карту или используйте действие. Следите за эффектами на картах.</Typography><Typography>Мгновенные карты «Не ржи!» отменяют розыгрыш — если успеете ответить.</Typography><Typography variant="body2" color="text.secondary">Подробные эффекты и исключения указаны на каждой карте.</Typography></Stack></DialogContent>
+        <DialogActions><Button onClick={() => setActiveDialog(null)}>Понятно</Button><Button variant="contained" onClick={() => { setActiveDialog(null); navigate('/lobby'); }}>К столу</Button></DialogActions>
+      </Dialog>
+      <Dialog open={activeDialog === 'settings'} onClose={() => setActiveDialog(null)} fullWidth maxWidth="xs" aria-labelledby="home-settings-title">
+        <DialogTitle id="home-settings-title" sx={{ fontFamily: fonts.display, fontSize: 30 }}>Настройки</DialogTitle>
+        <DialogContent dividers><Stack spacing={2}><Stack direction="row" alignItems="center" justifyContent="space-between"><Typography>Фоновая музыка</Typography><Switch checked={musicEnabled} onChange={(_, checked) => toggleMusic(checked)} inputProps={{ 'aria-label': 'Фоновая музыка' }} /></Stack>
+        <Box sx={{ px: 1 }}><Typography variant="body2" gutterBottom>Громкость</Typography><Slider aria-label="Громкость музыки" min={0} max={100} value={musicVolume} disabled={!musicEnabled} valueLabelDisplay="auto" onChange={(_, value) => { const next = Array.isArray(value) ? value[0] : value; setMusicVolume(next); if (audioRef.current) audioRef.current.volume = next / 100; }} /></Box><Typography variant="body2" color="text.secondary">Оформление можно переключить кнопкой в верхней части стола.</Typography></Stack></DialogContent>
+        <DialogActions><Button onClick={() => setActiveDialog(null)}>Готово</Button></DialogActions>
+      </Dialog>
+      <Dialog open={activeDialog === 'profile'} onClose={() => setActiveDialog(null)} fullWidth maxWidth="xs" aria-labelledby="home-profile-title">
+        <DialogTitle id="home-profile-title" sx={{ fontFamily: fonts.display, fontSize: 30 }}>Профиль игрока</DialogTitle>
+        <DialogContent dividers><Stack spacing={2}><TextField autoFocus fullWidth label="Ваш ник" value={profileName} inputProps={{ maxLength: 24 }} onChange={(event) => setProfileName(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') saveProfile(); }} /><Typography variant="body2" color="text.secondary">Вы играете как гость. Статистика партий пока не сохраняется.</Typography></Stack></DialogContent>
+        <DialogActions><Button onClick={() => setActiveDialog(null)}>Отмена</Button><Button variant="contained" disabled={!profileName.trim()} onClick={saveProfile}>Сохранить ник</Button></DialogActions>
+      </Dialog>
+      <audio ref={audioRef} src={backgroundMusic} loop preload="none" />
     </Box>
   );
 }

@@ -7,6 +7,8 @@ import { maybeEndOnDeckEmpty as endGameOnDeckEmpty } from './leader';
 import { cardSubtypeTags, isUnicornCard, cardMatchesGroup, isCardAvailableFromZone, isMaskedUnicorn, isActionBlockedByMask, isNurseryOnly } from './unicornTypes';
 import { HAND_LIMIT_BASE } from '../game/config';
 import { handLimitFor } from './handLimit';
+import { toEnvelope } from './continuation';
+import type { ActionFrame, Continuation, DrawFrame, EffectFrame, PlayFrame } from './continuation';
 
 /** Обновляет запись без накопления дублей при повторном разрешении. */
 export function updateStableEffect(player: PlayerState, key: string, sourceCardId: string, action: Record<string, any>): void {
@@ -106,6 +108,15 @@ export interface ResolveContext {
   optionalSkipped?: Array<{ cardId: string; kind: string; targetPlayer: string; playerId: string; quantity: number }>;
   /** В6-2a: kind текущего действия — нужен getScopePlayers, чтобы отличить баг scope от неисполнимого kind. */
   currentActionKind?: string;
+  continuation?: Continuation;
+  suspendContinuation?: (stack: Continuation) => void;
+  entry?: { pending?: any; pendingQueue?: any[]; continuation?: any };
+  suspended?: boolean;
+  resumeDraw?: DrawFrame;
+  currentEffectIndex?: number;
+  currentActionIndex?: number;
+  playFrame?: PlayFrame;
+  resumeFrames?: { effect: EffectFrame; action: ActionFrame; draw: DrawFrame };
   requestChoice?: (params: {
     actorId: string;
     chooserId: string;
@@ -645,8 +656,9 @@ function effectNeedsReactionWindow(eff: any): boolean {
  * у всех игроков, кроме источника события. Событие приходит из flow (тип разыгранной карты,
  * добор, etc.), поведение эффекта — целиком из данных карты. Возвращает затронутые эффекты.
  */
-export async function dispatchTrigger(ctx: ResolveContext, actorId: string, event: Trigger, _eventCardId?: string): Promise<TriggerPrompt[]> {
+export async function dispatchTrigger(ctx: ResolveContext, actorId: string, event: Trigger, _eventCardId?: string, excludedWatchers: readonly string[] = []): Promise<TriggerPrompt[]> {
   const prompts: TriggerPrompt[] = [];
+  const excluded = new Set(excludedWatchers);
   for (const owner of ctx.state.players) {
     if (owner.id === actorId) continue; // on_opponent_*: реагирует только чужой стабиль
     for (const cid of [...owner.stable]) {
@@ -655,7 +667,7 @@ export async function dispatchTrigger(ctx: ResolveContext, actorId: string, even
       const effects = card.effects as any[];
       for (let i = 0; i < effects.length; i++) {
         const eff = effects[i];
-        if (!eff || eff.trigger !== event) continue;
+        if (!eff || eff.trigger !== event || excluded.has(`${cid}:${i}`)) continue;
         const cond = (eff as any).condition;
         if (cond && !evaluateCondition(ctx, owner, cond)) continue;
         const whileZone = (eff as any).while_source_in;
@@ -1113,13 +1125,18 @@ export async function resolveEffect(ctx: ResolveContext, player: PlayerState, so
     return { success: true };
   }
   // For now: evaluate actions in order, honoring requires_success_of_previous and skipping impossible actions
-  let prevSucceeded = true;
-  let anySucceeded = false;
+  const resume = ctx.resumeFrames;
+  let prevSucceeded = resume?.action.previousSucceeded ?? true;
+  let anySucceeded = resume?.action.anySucceeded ?? false;
+  const startAction = resume?.action.actionIndex ?? 0;
   (ctx as any).currentSourceId = sourceCardId;
   // В6-2a/scope: собрать неразобранные селекторы до исполнения, чтобы список попал в отчёт
   reportScopeUnresolved(ctx, player, sourceCardId, effect.actions as any[]);
   const effectIndex = ((ctx.state.cards[sourceCardId] as any)?.effects || []).indexOf(effect);
-  for (const [actionIndex, action] of effect.actions.entries()) {
+  (ctx as any).currentEffectIndex = effectIndex;
+  for (let actionIndex = startAction; actionIndex < effect.actions.length; actionIndex += 1) {
+    const action = effect.actions[actionIndex];
+    (ctx as any).currentActionIndex = actionIndex;
     ctx.currentStableEffectKey = effect.trigger === 'while_in_stable'
       ? `${sourceCardId}:${effectIndex}:${actionIndex}` : undefined;
     normalizeActionTargets(action as any);
@@ -1135,7 +1152,9 @@ export async function resolveEffect(ctx: ResolveContext, player: PlayerState, so
       prevSucceeded = false;
       continue;
     }
+    (ctx as any).actionProgress = { previousSucceeded: prevSucceeded, anySucceeded };
     const ok = await executeAction(ctx, player, action);
+    if (ctx.suspended) return { success: true };
     ctx.bus.emit({ type: 'action_resolved', action, success: ok });
     if (ok) anySucceeded = true;
     prevSucceeded = ok;
@@ -1339,7 +1358,7 @@ function publishOptionalSkipped(ctx: ResolveContext): void {
 // Решафл сброса при пустой колоде — отдельная задача со своими тестами.
 async function executeDraw(ctx: ResolveContext, player: PlayerState, action: any): Promise<boolean> {
   const quantity = Number(action?.targets?.quantity?.value ?? 1);
-  if (!Number.isFinite(quantity) || quantity <= 0) return false;
+  if (!Number.isSafeInteger(quantity) || quantity <= 0) return false;
   const targetPlayer = String(action?.target_player || 'self');
   const isOptional = action?.optional === true;
   const recipients = drawRecipients(ctx, player, targetPlayer);
@@ -1350,33 +1369,89 @@ async function executeDraw(ctx: ResolveContext, player: PlayerState, action: any
       kind: 'draw',
       targetPlayer,
       playerId,
-      quantity: Math.floor(quantity),
+      quantity,
     });
   };
-  if (recipients.length === 0) {
+  const eligible = recipients.filter(owner => {
+    if (isOptional && owner.id !== player.id) { noteSkip(owner.id); return false; }
+    return true;
+  });
+  if (eligible.length === 0) {
     // Неизвестный target_player или chosen без выбора: не исполняем и не подменяем на себя.
-    noteSkip('');
+    if (recipients.length === 0) noteSkip('');
     return false;
   }
+
+  const resume = ctx.resumeFrames?.draw;
+  const startRecipient = resume?.recipientIndex ?? 0;
+  const startDraw = resume?.drawIndex ?? 0;
   let drawn = 0;
-  for (const owner of recipients) {
-    if (isOptional && owner.id !== player.id) { noteSkip(owner.id); continue; }
-    let deckArr = getZoneArrayWithShared(ctx, owner, 'deck');
-    if (!Array.isArray(deckArr)) continue;
-    // D1b-2: пустая колода при непустом сбросе — решафл вместо конца партии
-    if (deckArr.length === 0 && Array.isArray(ctx.state.discard) && ctx.state.discard.length > 0) {
-      reshuffleDiscardIntoDeck(ctx);
-      deckArr = getZoneArrayWithShared(ctx, owner, 'deck');
+  for (let recipientIndex = startRecipient; recipientIndex < eligible.length; recipientIndex += 1) {
+    const owner = eligible[recipientIndex];
+    const firstDrawIndex = recipientIndex === startRecipient ? startDraw : 0;
+    for (let drawIndex = firstDrawIndex; drawIndex < quantity; drawIndex += 1) {
+      let deckArr = getZoneArrayWithShared(ctx, owner, 'deck');
+      if (!Array.isArray(deckArr)) break;
+      // Reshuffle before this individual attempt's pre-draw trigger.
+      if (deckArr.length === 0 && Array.isArray(ctx.state.discard) && ctx.state.discard.length > 0) {
+        reshuffleDiscardIntoDeck(ctx);
+        deckArr = getZoneArrayWithShared(ctx, owner, 'deck');
+      }
+      const resumedAttempt = !!resume && recipientIndex === resume.recipientIndex && drawIndex === resume.drawIndex;
+      const pendingBeforeDispatch = ctx.entry?.pending;
+      const queueLengthBeforeDispatch = ctx.entry?.pendingQueue?.length ?? 0;
+      const processedWatchers = resumedAttempt ? resume?.processedWatchers || [] : [];
+      const drawPrompts = await dispatchTrigger(ctx, player.id, 'on_opponent_would_draw' as Trigger, undefined, processedWatchers);
+      const openedWindow = (!!ctx.entry?.pending && ctx.entry.pending !== pendingBeforeDispatch)
+        || (ctx.entry?.pendingQueue?.length ?? 0) > queueLengthBeforeDispatch;
+      if (openedWindow) {
+        const sourceId = String(ctx.currentSourceId || '');
+        const effectIndex = Number(ctx.currentEffectIndex ?? -1);
+        const actionIndex = Number(ctx.currentActionIndex ?? -1);
+        const progress = (ctx as any).actionProgress || { previousSucceeded: true, anySucceeded: false };
+        const processedWatcherIds = [...new Set([
+          ...processedWatchers,
+          ...drawPrompts.map(prompt => `${prompt.sourceCardId}:${prompt.effectIdx}`),
+        ])];
+        const drawFrame: DrawFrame = {
+          kind: 'draw', actorId: owner.id, cursor: drawIndex,
+          remaining: (eligible.length - recipientIndex - 1) * quantity + quantity - drawIndex,
+          sourceId, effectIndex: Math.max(0, effectIndex), actionIndex: Math.max(0, actionIndex),
+          recipientIds: eligible.map(candidate => candidate.id), recipientIndex, drawIndex, targetPlayer,
+          previousSucceeded: !!progress.previousSucceeded, anySucceeded: !!progress.anySucceeded,
+          processedWatchers: processedWatcherIds,
+        };
+        const playFrame = ctx.playFrame || {
+          kind: 'play' as const, playerId: player.id, cardId: sourceId, stage: 'trigger_effect', cursor: Math.max(0, effectIndex),
+        };
+        const effectFrame: EffectFrame = {
+          kind: 'effect', actorId: player.id, sourceId, effectIndex: Math.max(0, effectIndex),
+          cursor: Math.max(0, actionIndex), succeeded: !!progress.anySucceeded,
+        };
+        const actionFrame: ActionFrame = {
+          kind: 'action', actorId: player.id, sourceId, actionIndex: Math.max(0, actionIndex),
+          cursor: Math.max(0, actionIndex), previousSucceeded: !!progress.previousSucceeded,
+          anySucceeded: !!progress.anySucceeded,
+          resumeState: {
+            selectedTargets: ctx.selectedTargets || {}, selectedPlayers: ctx.selectedPlayers || {},
+            preventEffects: ctx.preventEffects || {}, ignoreTargets: ctx.ignoreTargets || {},
+          },
+        };
+        const stack: Continuation = { version: 1, frames: [playFrame, effectFrame, actionFrame, drawFrame] };
+        if (ctx.suspendContinuation) ctx.suspendContinuation(stack);
+        else if (ctx.entry) ctx.entry.continuation = toEnvelope(stack);
+        ctx.suspended = true;
+        return false;
     }
-    for (let i = 0; i < quantity; i++) {
-      const cardId = deckArr.pop(); // верх колоды — конец массива, как и в 'add'
+      const cardId = deckArr.pop();
       if (!cardId) break;
       owner.hand.push(cardId);
-      drawn++;
+      drawn += 1;
     }
   }
+  ctx.resumeFrames = undefined;
   maybeEndOnDeckEmpty(ctx);
-  return drawn > 0;
+  return drawn > 0 || !!resume;
 }
 
 async function executeAction(ctx: ResolveContext, player: PlayerState, action: Action): Promise<boolean> {
@@ -2451,7 +2526,6 @@ async function executeAction(ctx: ResolveContext, player: PlayerState, action: A
       // Неизвестный или ещё не реализованный вид действия: явный отказ, а не молчаливый успех.
       // Остаются нереализованными: choice (нужен UI await_choice). counter не реализуется намеренно —
       // механика Neigh/Super Neigh/Rewind/Objection живёт в окнах реакций gameService.ts.
-      console.warn('unhandled action kind: ' + String((action as any).kind));
       return false;
   }
 }

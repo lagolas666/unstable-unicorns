@@ -1,12 +1,12 @@
 import type { ContinuationEnvelope, JsonValue } from '../gameStore';
 
 // Поля ограничены идентификаторами и счётчиками: runtime-контекст не сохраняется.
-export type PlayFrame = { kind: 'play'; playerId: string; cardId: string; stage: string; cursor: number };
-export type EffectFrame = { kind: 'effect'; actorId: string; sourceId: string; effectIndex: number; cursor: number; succeeded: boolean };
-export type ActionFrame = { kind: 'action'; actorId: string; sourceId: string; actionIndex: number; cursor: number };
+export type PlayFrame = { kind: 'play'; playerId: string; cardId: string; stage: string; cursor: number; state?: JsonValue };
+export type EffectFrame = { kind: 'effect'; actorId: string; sourceId: string; effectIndex: number; cursor: number; succeeded: boolean; resumed?: boolean; continuePlay?: boolean };
+export type ActionFrame = { kind: 'action'; actorId: string; sourceId: string; actionIndex: number; cursor: number; previousSucceeded?: boolean; anySucceeded?: boolean; resumeState?: JsonValue };
 export type TriggerFrame = { kind: 'trigger'; trigger: string; actorId: string; sourceId: string; effectIndex: number; cursor: number };
 // Курсор считает обработанные попытки, remaining — оставшиеся попытки добора.
-export type DrawFrame = { kind: 'draw'; actorId: string; cursor: number; remaining: number };
+export type DrawFrame = { kind: 'draw'; actorId: string; cursor: number; remaining: number; sourceId?: string; effectIndex?: number; actionIndex?: number; recipientIds?: string[]; recipientIndex?: number; drawIndex?: number; targetPlayer?: string; previousSucceeded?: boolean; anySucceeded?: boolean; processedWatchers?: string[]; official?: boolean; via?: string };
 export type Frame = PlayFrame | EffectFrame | ActionFrame | TriggerFrame | DrawFrame;
 export type Continuation = { version: 1; frames: Frame[] };
 
@@ -18,21 +18,48 @@ const fields: Record<Frame['kind'], Record<string, 'string' | 'index' | 'boolean
   draw: { actorId: 'string', cursor: 'index', remaining: 'index' },
 };
 
+function isJsonValue(value: unknown): value is JsonValue {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (Array.isArray(value)) return value.every(isJsonValue);
+  if (!value || typeof value !== 'object' || Object.getPrototypeOf(value) !== Object.prototype) return false;
+  return Object.values(value as Record<string, unknown>).every(isJsonValue);
+}
+
 function isFrame(value: unknown): value is Frame {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.getPrototypeOf(value) !== Object.prototype) return false;
   const object = value as Record<string, unknown>;
   if (typeof object.kind !== 'string' || !Object.prototype.hasOwnProperty.call(fields, object.kind)) return false;
   const schema = fields[object.kind as Frame['kind']];
+  const optional = object.kind === 'play' ? ['state']
+    : object.kind === 'effect' ? ['resumed', 'continuePlay']
+    : object.kind === 'action' ? ['previousSucceeded', 'anySucceeded', 'resumeState']
+    : object.kind === 'draw' ? ['sourceId', 'effectIndex', 'actionIndex', 'recipientIds', 'recipientIndex', 'drawIndex', 'targetPlayer', 'previousSucceeded', 'anySucceeded', 'processedWatchers', 'official', 'via'] : [];
+  const allowed = new Set([...Object.keys(schema), ...optional, 'kind']);
+  const required = Object.keys(schema).filter(key => !optional.includes(key));
   const keys = Object.keys(object);
-  if (keys.length !== Object.keys(schema).length + 1 || !keys.every(key => key === 'kind' || Object.prototype.hasOwnProperty.call(schema, key))) return false;
-  return Object.entries(schema).every(([key, type]) => {
-    const item = object[key];
+  if (!required.every(key => Object.prototype.hasOwnProperty.call(object, key)) || !keys.every(key => allowed.has(key))) return false;
+  return Object.entries(object).every(([key, item]) => {
+    if (key === 'kind') return true;
+    if (optional.includes(key)) {
+      if (key === 'resumeState' || key === 'state') return isJsonValue(item);
+      if (key === 'recipientIds' || key === 'processedWatchers') return Array.isArray(item) && item.every(value => typeof value === 'string');
+      if (['effectIndex','actionIndex','recipientIndex','drawIndex'].includes(key)) return Number.isSafeInteger(item) && Number(item) >= 0;
+      if (['resumed','continuePlay','previousSucceeded','anySucceeded','official'].includes(key)) return typeof item === 'boolean';
+      return typeof item === 'string';
+    }
+    const type = (schema as Record<string, 'string' | 'index' | 'boolean'>)[key];
     return type === 'index' ? typeof item === 'number' && Number.isSafeInteger(item) && item >= 0 : typeof item === type;
   });
 }
 
 export type DrawAttempt = { kind: 'attempt'; actorId: string; cursor: number } | { kind: 'complete' };
 export type DrawAttemptResult = { kind: 'drawn' | 'cancelled'; frame: DrawFrame };
+
+export function replaceTop(stack: Continuation, frame: Frame): Continuation {
+  if (stack.frames.length === 0 || !isFrame(frame)) throw new Error('Invalid top frame');
+  return { version: 1, frames: [...stack.frames.slice(0, -1), { ...frame }] };
+}
 
 // Сумма счётчиков постоянна; её переполнение сделало бы дальнейшее продвижение некорректным.
 function validateDrawFrame(frame: DrawFrame): void {

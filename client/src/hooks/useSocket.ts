@@ -89,7 +89,7 @@ export interface UseGameSocketResult {
   drawCard: () => Promise<SocketAck | null>;
   endTurn: () => Promise<SocketAck | null>;
   /** cardId нужен окну await_choice (защитник называет карту); без аргумента — пропуск окна реакции. */
-  resolvePending: (extra?: { cardId?: string }) => Promise<SocketAck | null>;
+  resolvePending: (extra?: { cardId?: string; confirm?: boolean }) => Promise<SocketAck | null>;
   /** Реакция в открытом окне: поля зависят от вида (см. ReactExtra и handlers.ts). */
   react: (kind: string, extra?: ReactExtra) => Promise<SocketAck | null>;
 }
@@ -109,6 +109,9 @@ export function useGameSocket(gameId: string | undefined, playerId: string | und
   useEffect(() => {
     if (!socket) return;
 
+    let disposed = false;
+    let joining = false;
+
     const onState = (payload: any) => {
       // Сервер может прислать как сам GameState, так и { id, state } при создании игры
       const st = payload?.players && payload?.turn ? payload : payload?.state;
@@ -126,44 +129,44 @@ export function useGameSocket(gameId: string | undefined, playerId: string | und
     socket.on('logs_update', onLogs);
     socket.on('pending_update', onPending);
 
-    return () => {
-      socket.off('state_update', onState);
-      socket.off('logs_update', onLogs);
-      socket.off('pending_update', onPending);
-    };
-  }, [socket]);
-
-  // Вход в комнату игры: join_game {gameId, playerId?} + ack, при выходе — leave_game {gameId}
-  useEffect(() => {
-    if (!socket || !gameId) return;
-    let cancelled = false;
-
-    (async () => {
+    const joinCurrentGame = async () => {
+      if (!gameId || joining || disposed) return;
+      joining = true;
       const res = await emitWithAck(socket, 'join_game', { gameId, playerId });
-      if (cancelled) return;
+      joining = false;
+      if (disposed) return;
       if (!res) {
-        setLastError({ event: 'join_game', code: 'NO_ACK', message: 'Сервер не ответил на вход в игру' });
+        setLastError({ event: 'join_game', code: 'NO_ACK', message: 'Сервер не ответил на восстановление соединения' });
         return;
       }
       if (res.ok) {
         if (res.state) setState(res.state);
         if (res.logs) setLogs(res.logs);
-        // pending из ack — снимок окна на момент входа.
-        // Явный null закрывает окно, отсутствие поля ничего не меняет,
-        // а уже истёкшее окно не показываем: пока шло переподключение,
-        // таймер реакции мог выйти в ноль.
         setPending((current) => {
           const next = nextPending(current, res.pending);
           return isPendingAlive(next) ? next : null;
         });
+        setLastError(null);
       } else {
         setLastError({ event: 'join_game', code: res.code, message: res.message });
       }
-    })();
+    };
+    socket.on('connect', joinCurrentGame);
+    if (socket.connected) void joinCurrentGame();
 
     return () => {
-      cancelled = true;
-      // Выход из комнаты с ack: сервер ответит даже если игры уже нет
+      disposed = true;
+      socket.off('connect', joinCurrentGame);
+      socket.off('state_update', onState);
+      socket.off('logs_update', onLogs);
+      socket.off('pending_update', onPending);
+    };
+  }, [socket, gameId, playerId]);
+
+  // Вход в комнату игры: join_game {gameId, playerId?} + ack, при выходе — leave_game {gameId}
+  useEffect(() => {
+    if (!socket || !gameId) return;
+    return () => {
       void emitWithAck(socket, 'leave_game', { gameId });
     };
   }, [socket, gameId, playerId]);
@@ -211,7 +214,7 @@ export function useGameSocket(gameId: string | undefined, playerId: string | und
 
   // resolve_pending и react обслуживает движок: server/src/socket/handlers.ts (L239 и L256).
   // Успех несёт state/pending/logs, отказ — код и текст; окно реакции показывает отказ, не закрываясь.
-  const resolvePending = useCallback(async (extra?: { cardId?: string }) => {
+  const resolvePending = useCallback(async (extra?: { cardId?: string; confirm?: boolean }) => {
     // playerId обязателен: сервер сверяет его с владельцем окна (guard в gameService).
     // Без него пропуск закрывал бы чужое окно реакции и лишал соперников права на Neigh.
     if (!socket || !gameId || !playerId) return null;
@@ -219,6 +222,7 @@ export function useGameSocket(gameId: string | undefined, playerId: string | und
       gameId,
       playerId,
       ...(extra?.cardId ? { cardId: extra.cardId } : {}),
+      ...(extra?.confirm === true ? { confirm: true } : {}),
     });
     return handleAck('resolve_pending', res);
   }, [socket, gameId, playerId, handleAck]);
